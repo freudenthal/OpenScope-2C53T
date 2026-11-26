@@ -11,6 +11,7 @@ import os
 import struct
 import sys
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from openscope import proto  # noqa: E402
@@ -538,6 +539,113 @@ class TestMeterFunctions(unittest.TestCase):
                     b"\x02\x00\x01\x01a\x00"):        # empty, no entry, no name len, cut, no unit, 2nd missing
             with self.assertRaises(proto.ProtocolError, msg=bad.hex()):
                 proto.parse_description(bytes([1]) + struct.pack("<BH", 5, len(bad)) + bad)
+
+
+
+WAVES_13 = tuple(proto.SiggenWaveform(i, i in (1, 2), n) for i, n in enumerate((
+    "Sine", "Square", "Sawtooth", "Half Wave", "Full Wave", "Step", "Rev Step", "Exp Rise",
+    "Exp Fall", "DC", "Multi-tone", "Sinc Pulse", "Lorentz")))
+SIGGEN_INFO = proto.SiggenInfo(True, 1000, 50_000_000, 1000, 3000, 100, 0, 100, WAVES_13)
+
+
+class TestSiggen(unittest.TestCase):
+    """stage-282: SIGGEN_STATE, SET_SIGGEN, DESCRIPTION section 6, CLI units."""
+
+    def test_state_round_trip_and_layout(self):
+        st = proto.SiggenState(1, 1, 1_000_000, 3000, 50, True, proto.SIGGEN_OWNER_HOST, 1_000_040)
+        b = proto.encode_siggen_state(st)
+        self.assertEqual(len(b), 16)
+        self.assertEqual(b[:3], bytes([1, 16, 1]))
+        self.assertEqual(proto.parse_siggen_state(b), st)
+        self.assertEqual((st.freq_hz, st.amplitude_v, st.actual_hz), (1000.0, 3.0, 1000.04))
+        self.assertTrue(st.host_owned)
+        self.assertEqual(st.owner_name, "host")
+
+    def test_state_off_has_no_owner_appended_ignored_short_refused(self):
+        b = bytearray(proto.encode_siggen_state(
+            proto.SiggenState(1, 0, 1000, 0, 0, False, proto.SIGGEN_OWNER_HOST, 0)))
+        self.assertEqual(proto.parse_siggen_state(bytes(b)).owner, proto.SIGGEN_OWNER_NONE)
+        longer = bytes(b) + b"\x77\x88"
+        longer = longer[:1] + bytes([len(longer)]) + longer[2:]
+        self.assertEqual(proto.parse_siggen_state(longer).freq_mhz, 1000)
+        for bad in (b"", b"\x01", bytes([2]) + bytes(b[1:]), bytes(b[:15]),
+                    bytes(b[:1]) + bytes([15]) + bytes(b[2:15])):
+            with self.assertRaises(proto.ProtocolError, msg=bad.hex()):
+                proto.parse_siggen_state(bad)
+
+    def test_payload_set_siggen(self):
+        self.assertEqual(proto.payload_set_siggen(1, 1_000_000, 3000, 50, True),
+                         bytes([1]) + struct.pack("<IHBB", 1_000_000, 3000, 50, 1))
+        self.assertEqual(len(proto.payload_set_siggen(12, 2 ** 32 - 1, 65535, 255, False)), 9)
+        for args in ((13, 0, 0, 0, 0), (-1, 0, 0, 0, 0), (True, 0, 0, 0, 0), ("1", 0, 0, 0, 0),
+                     (0, 2 ** 32, 0, 0, 0), (0, -1, 0, 0, 0), (0, 1.5, 0, 0, 0),
+                     (0, 0, 65536, 0, 0), (0, 0, 0, 256, 0)):
+            with self.assertRaises(ValueError, msg=repr(args)):
+                proto.payload_set_siggen(*args)
+
+    def test_section_6_round_trip(self):
+        d = sample_description(siggen=SIGGEN_INFO)
+        back = proto.parse_description(proto.encode_description(d))
+        self.assertEqual(back, d)
+        self.assertEqual(back.skipped, ())
+        g = back.siggen
+        self.assertEqual(len(g.waveforms), 13)
+        self.assertEqual([w.name for w in g.waveforms if w.has_duty], ["Square", "Sawtooth"])
+        self.assertEqual((g.freq_max_mhz, g.amp_max_mvpp), (50_000_000, 3000))
+
+    def test_an_older_parser_skips_section_6(self):
+        # A parser from before stage-282 does not know id 6: it walks past it
+        # by its length, and every other section reads the same.
+        d = sample_description(siggen=SIGGEN_INFO, meter_functions=METER_11)
+        p = proto.encode_description(d)
+        with unittest.mock.patch.object(proto, "DESC_SEC_SIGGEN", 250):
+            old = proto.parse_description(p)
+        self.assertEqual(old.skipped, (6,))
+        self.assertIsNone(old.siggen)
+        self.assertEqual(old.meter_functions, METER_11)
+        self.assertEqual(old.identity, d.identity)
+        self.assertEqual(old.rates, d.rates)
+
+    def test_waveform_names(self):
+        g = SIGGEN_INFO
+        for name in ("sine", "Sine", "SINE", 0, "0"):
+            self.assertEqual(g.waveform(name).id, 0, name)
+        self.assertEqual(g.waveform("rev-step").id, 6)
+        self.assertEqual(g.waveform("multi tone").id, 10)
+        self.assertEqual(g.waveform("sinc_pulse").id, 11)
+        for bad in ("triangle", 13, "13", -1, True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                g.waveform(bad)
+        self.assertEqual(g.waveform_name(12), "Lorentz")
+        self.assertEqual(g.waveform_name(40), "waveform 40")
+        self.assertEqual(WAVES_13[6].cli_name, "rev-step")
+
+    def test_section_6_texts_cut_malformed_refused(self):
+        long = proto.SiggenInfo(False, 1, 2, 3, 4, 5, 6, 7, (proto.SiggenWaveform(0, True, "W" * 20),))
+        back = proto.parse_description(proto.encode_description(sample_description(siggen=long))).siggen
+        self.assertEqual(back.waveforms[0].name, "W" * 15)
+        self.assertFalse(back.output_path)
+        fixed = struct.pack("<BIIIHHBBB", 1, 1000, 50_000_000, 1000, 3000, 100, 0, 100, 1)
+        sec = fixed + b"\x00\x00\x02ab" + b"\x99"         # a later field after the list
+        g = proto.parse_description(bytes([1]) + struct.pack("<BH", 6, len(sec)) + sec).siggen
+        self.assertEqual(g.waveforms, (proto.SiggenWaveform(0, False, "ab"),))
+        for bad in (b"", fixed[:19], fixed, fixed + b"\x00\x00", fixed + b"\x00\x00\x05ab"):
+            with self.assertRaises(proto.ProtocolError, msg=bad.hex()):
+                proto.parse_description(bytes([1]) + struct.pack("<BH", 6, len(bad)) + bad)
+
+    def test_cli_units(self):
+        for text, unit, want in (("1k", "Hz", 1000.0), ("2.5k", "Hz", 2500.0), ("440", "Hz", 440.0),
+                                 ("1kHz", "Hz", 1000.0), ("1 kHz", "Hz", 1000.0), ("1M", "Hz", 1e6),
+                                 ("2", "V", 2.0), ("2.5", "V", 2.5), ("100m", "V", 0.1),
+                                 ("500mV", "V", 0.5), ("1e3", "", 1000.0), ("-5", "", -5.0)):
+            self.assertAlmostEqual(proto.parse_quantity(text, unit), want, msg=text)
+        for bad in ("", "k", "abc", "1x", "1kk", "nan", "inf", "1 k k"):
+            with self.assertRaises(ValueError, msg=bad):
+                proto.parse_quantity(bad, "Hz")
+        self.assertEqual(proto.format_hz(1000.0), "1 kHz")
+        self.assertEqual(proto.format_hz(1000.04), "1.00004 kHz")
+        self.assertEqual(proto.format_hz(440.0), "440 Hz")
+        self.assertEqual(proto.format_hz(0.5), "0.5 Hz")
 
 
 if __name__ == "__main__":

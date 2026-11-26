@@ -52,7 +52,12 @@ IDEMPOTENT = frozenset({proto.CMD_PING, proto.CMD_STATUS, proto.CMD_GET_METER,
                         proto.CMD_SET_MODE, proto.CMD_SET_TIMEBASE, proto.CMD_SET_VDIV,
                         proto.CMD_SET_TRIGGER, proto.CMD_RUN_STOP,
                         proto.CMD_GET_DESCRIPTION, proto.CMD_SET_PROBE,
-                        proto.CMD_SET_METER_MODE})   # the function in force again: no change
+                        proto.CMD_SET_METER_MODE,    # the function in force again: no change
+                        proto.CMD_GET_SIGGEN})
+# SET_SIGGEN is absolute too, but it is NOT re-sent after a lost port: the
+# library never turns the generator output on by itself after a reconnect
+# (stage-282). The host lease turns host output off when the link is quiet,
+# so after a reconnect the output is off until a program asks again.
 
 # Shell commands that only read. The shell also has commands that reset the
 # device (fwapply, fwswap, reboot bootloader) or write flash, so a shell line
@@ -381,6 +386,49 @@ class Device:
         self._request_slow(proto.CMD_SET_METER_MODE, proto.payload_set_meter_mode(f.id),
                            self.SET_TIMEOUT_S)
         return f
+
+    # ── signal generator (stage-282) ──────────────────────────────
+    def siggen(self) -> proto.SiggenState:
+        """Waveform, frequency, amplitude, duty, output switch, owner and the
+        frequency the timer makes, as the firmware holds them."""
+        return proto.parse_siggen_state(
+            self.request(proto.CMD_GET_SIGGEN, expect=(proto.RSP_SIGGEN_STATE,)).payload)
+
+    def siggen_waveform(self, id_or_name) -> proto.SiggenWaveform:
+        """The waveform `id_or_name` names on this firmware (description
+        section 6). ValueError when the firmware lists none (before stage-282)
+        or not this one."""
+        info = self.description().siggen
+        if info is None:
+            raise ValueError("this firmware does not describe a signal generator (needs stage-282 "
+                             "firmware, API level 3)")
+        return info.waveform(id_or_name)
+
+    def set_siggen(self, waveform=None, freq_hz: Optional[float] = None,
+                   amp_v: Optional[float] = None, duty_pct: Optional[int] = None,
+                   output_on: Optional[bool] = None) -> proto.SiggenState:
+        """Set the generator; None keeps the value the unit has now (one
+        GET_SIGGEN first). Needs signal generator mode (else Nak
+        UNSUPPORTED_IN_MODE). Returns the values in force: the firmware rounds
+        to whole Hz and 0.1 V and clamps to its limits. Output that this call
+        turns on goes off about 3 s after this program stops talking to the
+        unit (host lease): keep polling siggen() to hold it."""
+        wid = None if waveform is None else self.siggen_waveform(waveform).id
+        cur = None
+        if None in (wid, freq_hz, amp_v, duty_pct, output_on):
+            cur = self.siggen()
+        payload = proto.payload_set_siggen(
+            cur.waveform if wid is None else wid,
+            cur.freq_mhz if freq_hz is None else int(round(freq_hz * 1000)),
+            cur.amp_mvpp if amp_v is None else int(round(amp_v * 1000)),
+            cur.duty_pct if duty_pct is None else int(duty_pct),
+            cur.output_on if output_on is None else bool(output_on))
+        old, self.timeout = self.timeout, max(self.timeout, self.SET_TIMEOUT_S)
+        try:
+            return proto.parse_siggen_state(
+                self.request(proto.CMD_SET_SIGGEN, payload, expect=(proto.RSP_SIGGEN_STATE,)).payload)
+        finally:
+            self.timeout = old
 
     # ── ASCII shell (same port; §3.2 keeps it alive next to the protocol) ──
     def shell(self, line: str, timeout: float = 3.0) -> str:

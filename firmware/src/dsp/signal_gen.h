@@ -6,15 +6,20 @@
  * cycle (0x08029E14), then re-apply the timer (0x08029D40). The math is in
  * siggen_wave.c, the registers in drivers/dac_output.c.
  *
- * Stage-280 policy: the output goes off when the unit leaves generator mode
- * (siggen_mode_left(), called by every mode change). Stock may keep it on
- * (fork 4bf87c07: its apply has no mode-switch caller); stage-282 decides.
+ * Mode rule (stage-280, kept by stage-282): the output goes off when the
+ * unit leaves generator mode (siggen_mode_left(), called by every mode
+ * change). Stock may keep it on (fork 4bf87c07: its apply has no
+ * mode-switch caller); not checked on stock (G-480).
  *
- * SIGGEN_HW: 1 when this build drives the hardware. The warm-handoff family
- * (guest-coldtrace) keeps the generator inert unless FPGA_SIGGEN_DAC2 is set
- * (target guest-coldtrace-siggen): no DAC2, TMR7 or DMA2 access, PA5 left as
- * reset leaves it, and siggen_enable() changes nothing (the UI never claims
- * ON). The emulator build has no hardware.
+ * Owner (stage-282, drivers/siggen_link.h): who turned the output on, the
+ * unit (keys, shell) or a host (SET_SIGGEN). Host output has a lease: the
+ * USB task turns it off when the link goes quiet.
+ *
+ * SIGGEN_HW: 1 when this build drives the hardware. A warm-handoff build
+ * without FPGA_SIGGEN_DAC2 keeps the generator inert: no DAC2, TMR7 or DMA2
+ * access, PA5 left as reset leaves it, and siggen_enable() changes nothing
+ * (the UI never claims ON). guest-coldtrace has FPGA_SIGGEN_DAC2 from
+ * stage-282. The emulator build has no hardware.
  */
 
 #ifndef SIGNAL_GEN_H
@@ -53,7 +58,16 @@ void siggen_set_frequency(uint32_t freq_hz);   /* clamped to 50 kHz */
 void siggen_set_waveform(uint8_t wave);        /* ignored if >= 13 */
 void siggen_set_amplitude_dv(uint8_t amp_dv);  /* clamped to 30 */
 void siggen_set_duty(uint8_t pct);             /* clamped to 100 */
-void siggen_enable(bool enable);
+void siggen_enable(bool enable);                 /* owner: the unit */
+void siggen_enable_by(bool enable, uint8_t who); /* who: SIGGEN_OWNER_* */
+
+/* Load every field at once (clamped as the setters clamp; an unknown
+ * waveform keeps the current one), rebuild the cycle once, then apply the
+ * enable as `who`. One rebuild instead of four for a link SET. */
+void siggen_configure(const siggen_config_t *want, uint8_t who);
+
+/* SIGGEN_OWNER_*: NONE while the output is off. */
+uint8_t siggen_owner(void);
 
 /* The unit left generator mode: output off (stage-280). No-op when off. */
 void siggen_mode_left(void);

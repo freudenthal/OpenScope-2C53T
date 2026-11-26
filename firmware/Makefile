@@ -593,7 +593,7 @@ $(BUILD_DIR)/test_esp_comm: tests/test_esp_comm.c src/drivers/esp_comm.c src/dri
 test-esp-comm: $(BUILD_DIR)/test_esp_comm
 	$<
 
-$(BUILD_DIR)/test_remote_proto: tests/test_remote_proto.c src/drivers/esp_comm.c src/drivers/esp_comm.h src/drivers/acq_ctrl.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_remote_proto: tests/test_remote_proto.c src/drivers/esp_comm.c src/drivers/esp_comm.h src/drivers/acq_ctrl.h src/drivers/siggen_link.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Isrc/drivers $< src/drivers/esp_comm.c -o $@
 
 test-remote-proto: $(BUILD_DIR)/test_remote_proto test-esp-comm
@@ -1112,7 +1112,7 @@ guest-coldtrace-usart: clean all
 # set on the unit, so RTT can never be read; the image keeps 1,224 B of RAM.
 # stage-270: -DFPGA_METER_SUBMODES=1 (every meter function; the acceptance test
 # in the guest-coldtrace-meter comment below passed on unit #1, 2026-11-25).
-guest-coldtrace: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1
+guest-coldtrace: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1 -DFPGA_SIGGEN_DAC2=1
 guest-coldtrace: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace: clean all
 
@@ -1125,11 +1125,12 @@ guest-coldtrace-faulttest: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -D
 guest-coldtrace-faulttest: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace-faulttest: clean all
 
-# Stage-280 (2026-11-26): guest-coldtrace plus the signal generator on DAC
-# channel 2 (PA5), as stock V1.2.0 (DMA2 channel 4, TMR7). FPGA_SIGGEN_DAC2=1
-# also adds the bench shell commands `dac2` and `siggen`. guest-coldtrace keeps
-# the inert generator until stage-282 folds this in.
-guest-coldtrace-siggen: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1 -DFPGA_SIGGEN_DAC2=1
+# Stage-280 (2026-11-26): the signal generator on DAC channel 2 (PA5), as
+# stock V1.2.0 (DMA2 channel 4, TMR7). FPGA_SIGGEN_DAC2=1 adds the output path
+# and the shell command `siggen`; stage-282 folded it into guest-coldtrace.
+# This target is guest-coldtrace plus FPGA_SIGGEN_PROBE=1: the bench probe
+# `dac2` (a static DAC2 level), never on a shipping image.
+guest-coldtrace-siggen: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1 -DFPGA_SIGGEN_DAC2=1 -DFPGA_SIGGEN_PROBE=1
 guest-coldtrace-siggen: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace-siggen: clean all
 

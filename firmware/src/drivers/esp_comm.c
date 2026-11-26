@@ -709,7 +709,7 @@ static void handle_get_description(const esp_packet_t *pkt)
      * frames, and the reply is sent before the next one is parsed. */
     static uint8_t out[ESP_DESCRIPTION_LEN];
     uint8_t *p = out;
-    uint8_t *ident, *meter;
+    uint8_t *ident, *meter, *siggen;
     unsigned i, c;
 
     if (!ctrl_len_ok(pkt, 0, control_ops && control_ops->get_description))
@@ -771,6 +771,28 @@ static void handle_get_description(const esp_packet_t *pkt)
         put_u16(&meter[1], (uint16_t)(p - meter - 3));
     }
 
+    /* stage-282: the generator's limits and waveforms, after section 5. */
+    if (d.siggen_n) {
+        const uint8_t n = (d.siggen_n < ESP_SIGGEN_WAVEFORMS) ? d.siggen_n : ESP_SIGGEN_WAVEFORMS;
+        siggen = p;
+        p = put_section(p, ESP_DESC_SEC_SIGGEN, 0);
+        *p++ = d.siggen_output_path ? 1u : 0u;
+        put_u32(p, d.siggen_freq_min_mhz); p += 4;
+        put_u32(p, d.siggen_freq_max_mhz); p += 4;
+        put_u32(p, d.siggen_freq_step_mhz); p += 4;
+        put_u16(p, d.siggen_amp_max_mvpp); p += 2;
+        put_u16(p, d.siggen_amp_step_mv); p += 2;
+        *p++ = d.siggen_duty_min;
+        *p++ = d.siggen_duty_max;
+        *p++ = n;
+        for (i = 0; i < n; i++) {
+            *p++ = (uint8_t)i;
+            *p++ = d.siggen_has_duty[i] ? 1u : 0u;
+            p = put_text(p, d.siggen_name[i], ESP_DESC_SIGGEN_NAME_MAX);
+        }
+        put_u16(&siggen[1], (uint16_t)(p - siggen - 3));
+    }
+
     esp_comm_send_response(ESP_RSP_DESCRIPTION, out, (uint16_t)(p - out));
 }
 
@@ -785,6 +807,61 @@ static void handle_set_meter_mode(const esp_packet_t *pkt)
         return;
     }
     ctrl_reply(control_ops->set_meter_function(pkt->payload[0]));
+}
+
+/* ─── Signal generator (stage-282) — layouts in esp_comm.h ─── */
+
+static void send_siggen_state(void)
+{
+    esp_siggen_state_t g;
+    uint8_t out[ESP_SIGGEN_STATE_LEN];
+
+    memset(&g, 0, sizeof(g));
+    control_ops->get_siggen(&g);
+    out[0] = ESP_SIGGEN_STATE_VERSION;
+    out[1] = ESP_SIGGEN_STATE_LEN;
+    out[2] = g.waveform;
+    put_u32(&out[3], g.freq_mhz);
+    put_u16(&out[7], g.amp_mvpp);
+    out[9] = g.duty_pct;
+    out[10] = g.output_on ? 1u : 0u;
+    out[11] = g.output_on ? g.owner : 0u;      /* an off output has no owner */
+    put_u32(&out[12], g.actual_mhz);
+    esp_comm_send_response(ESP_RSP_SIGGEN_STATE, out, ESP_SIGGEN_STATE_LEN);
+}
+
+static void handle_get_siggen(const esp_packet_t *pkt)
+{
+    if (!ctrl_len_ok(pkt, 0, control_ops && control_ops->get_siggen))
+        return;
+    send_siggen_state();
+}
+
+static void handle_set_siggen(const esp_packet_t *pkt)
+{
+    esp_siggen_set_t req;
+    esp_ctrl_result_t r;
+    const uint8_t *q = pkt->payload;
+
+    if (!ctrl_len_ok(pkt, ESP_CMD_SET_SIGGEN_LEN,
+                     control_ops && control_ops->set_siggen && control_ops->get_siggen))
+        return;
+    if (q[0] >= ESP_SIGGEN_WAVEFORMS || q[8] > 1) {
+        esp_comm_send_nak(ESP_ERR_BAD_ARG);       /* one bad field: nothing changes */
+        return;
+    }
+    req.waveform  = q[0];
+    req.freq_mhz  = (uint32_t)q[1] | ((uint32_t)q[2] << 8) | ((uint32_t)q[3] << 16) |
+                    ((uint32_t)q[4] << 24);
+    req.amp_mvpp  = (uint16_t)(q[5] | (q[6] << 8));
+    req.duty_pct  = q[7];
+    req.output_on = q[8] != 0;
+    r = control_ops->set_siggen(&req);
+    if (r != ESP_CTRL_OK) {
+        ctrl_reply(r);
+        return;
+    }
+    send_siggen_state();                          /* the values in force, after clamping */
 }
 
 static void handle_set_probe(const esp_packet_t *pkt)
@@ -1062,6 +1139,8 @@ void esp_comm_process(const esp_packet_t *pkt)
     case ESP_CMD_GET_DESCRIPTION:   handle_get_description(pkt); break;
     case ESP_CMD_SET_PROBE:         handle_set_probe(pkt); break;
     case ESP_CMD_SET_METER_MODE:    handle_set_meter_mode(pkt); break;
+    case ESP_CMD_GET_SIGGEN:        handle_get_siggen(pkt); break;
+    case ESP_CMD_SET_SIGGEN:        handle_set_siggen(pkt); break;
 #if ESP_COMM_TRANSFER_STUBS
     /* ESP32 co-processor staging. The flash writes are still TODO, so these
      * are compiled only where that is understood (the legacy flow tests). */

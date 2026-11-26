@@ -7,6 +7,7 @@
  */
 
 #include "signal_gen.h"
+#include "siggen_link.h"
 #if SIGGEN_HW
 #include "dac_output.h"
 #endif
@@ -21,6 +22,7 @@ static uint16_t g_cycle[SIGGEN_CYCLE_SAMPLES];
 static bool g_cycle_built = false;
 static siggen_timing_t g_timing;
 static bool g_timing_valid = false;
+static uint8_t g_owner = SIGGEN_OWNER_NONE;
 
 static uint32_t timer_clock(void)
 {
@@ -74,6 +76,10 @@ void siggen_init(const siggen_config_t *cfg)
         g_config.duty_pct = SIGGEN_DEFAULT_DUTY;
         g_config.output_enabled = false;
     }
+#if !defined(EMULATOR_BUILD) && !SIGGEN_HW
+    g_config.output_enabled = false;    /* inert: the UI never claims ON */
+#endif
+    g_owner = g_config.output_enabled ? SIGGEN_OWNER_UNIT : SIGGEN_OWNER_NONE;
     rebuild();
     apply();
 }
@@ -106,15 +112,42 @@ void siggen_set_duty(uint8_t pct)
     rebuild();
 }
 
-void siggen_enable(bool enable)
+void siggen_enable_by(bool enable, uint8_t who)
 {
 #if !defined(EMULATOR_BUILD) && !SIGGEN_HW
-    /* guest-coldtrace: inert generator (see signal_gen.h). */
-    (void)enable;
+    /* inert generator (see signal_gen.h). */
+    (void)enable; (void)who;
 #else
+    g_owner = siggen_owner_after(g_config.output_enabled, enable, g_owner, who);
     g_config.output_enabled = enable;
     apply();
 #endif
+}
+
+void siggen_enable(bool enable)
+{
+    siggen_enable_by(enable, SIGGEN_OWNER_UNIT);
+}
+
+void siggen_configure(const siggen_config_t *want, uint8_t who)
+{
+    if (want->waveform < SIGGEN_WAVEFORM_COUNT)
+        g_config.waveform = want->waveform;
+    g_config.frequency_hz = want->frequency_hz > SIGGEN_FREQ_MAX_HZ ? SIGGEN_FREQ_MAX_HZ
+                                                                   : want->frequency_hz;
+    g_config.amplitude_dv = want->amplitude_dv > SIGGEN_AMP_MAX_DV ? SIGGEN_AMP_MAX_DV
+                                                                   : want->amplitude_dv;
+    g_config.duty_pct = want->duty_pct > SIGGEN_DUTY_MAX ? SIGGEN_DUTY_MAX : want->duty_pct;
+    rebuild();
+    siggen_enable_by(want->output_enabled, who);    /* applies the timer (inert: nothing) */
+#if !defined(EMULATOR_BUILD) && !SIGGEN_HW
+    apply();                                        /* keeps g_timing_valid false */
+#endif
+}
+
+uint8_t siggen_owner(void)
+{
+    return g_config.output_enabled ? g_owner : SIGGEN_OWNER_NONE;
 }
 
 void siggen_mode_left(void)

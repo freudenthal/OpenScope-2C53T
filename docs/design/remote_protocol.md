@@ -229,6 +229,8 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | `0x29` | `RUN_STOP` | `u8 running` | mirrors `scope_state.running` |
 | `0x2A` | `GET_DESCRIPTION` | — | the unit's tables in one reply (`DESCRIPTION`, §9.1) |
 | `0x2B` | `SET_PROBE` | `u8 channel`, `u8 factor` | channel 1\|2, factor 1\|10; `BAD_ARG` otherwise (§9.1) |
+| `0x2C` | `GET_SIGGEN` | — | the generator (`SIGGEN_STATE`, §9.4) |
+| `0x2D` | `SET_SIGGEN` | `u8 waveform`, `u32 freq_mHz`, `u16 amplitude_mVpp`, `u8 duty_pct`, `u8 output_on` | `SIGGEN_STATE` with the values in force (rounded, clamped); `BAD_ARG` for an unknown waveform or `output_on` > 1, `UNSUPPORTED_IN_MODE` outside generator mode (§9.4) |
 
 #### Device → host
 
@@ -243,6 +245,7 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | `0x92` | `SCOPE_STATE` | packed `scope_state_t` |
 | `0x93` | `EVENT` | `u8 event_id`, `u8 detail` — mode change, button press, capture armed |
 | `0x94` | `DESCRIPTION` | version + sections (§9.1) |
+| `0x95` | `SIGGEN_STATE` | `u8 version`, `u8 length`, generator fields (§9.4) |
 
 Add error codes to the existing `ESP_ERR_*` list for `UNSUPPORTED_IN_MODE` and
 `NO_CAPTURE_DATA`. **`NO_CAPTURE_DATA` is the correct reply when `fpga_data_ready()` is false.**
@@ -603,7 +606,7 @@ also draws it.
 ### 9.2 Unit identity and API level (stage-190)
 
 **DESCRIPTION section 7 "identity".** Appended after section 4 (id 5 is the meter, §9.3; id 6
-is kept for the generator). A host from before this stage skips it by the rule of §9.1.
+is the generator, §9.4). A host from before this stage skips it by the rule of §9.1.
 
 ```
 u8[12] uid           MCU unique ID: the words at 0x1FFFF7E8, 0x1FFFF7EC, 0x1FFFF7F0,
@@ -627,6 +630,7 @@ calculated from it.
 * A host reads "no section 7" (or no `GET_DESCRIPTION`) as level 0.
 * Level 1 = this stage: sections 1-4 and 7, `SET_PROBE`, every command before them.
 * Level 2 = stage-272: `SET_METER_MODE` and section 5 (§9.3).
+* Level 3 = stage-282: `GET_SIGGEN`, `SET_SIGGEN` and section 6 (§9.4).
 * Raise the level by 1 in the change that adds a command, a section or a field that the GUI
   uses. Never lower it. A fix that does not change the link does not raise it.
 * The GUI states the lowest level that it needs. Below that level it asks for a firmware
@@ -692,3 +696,88 @@ firmware), `Description.meter_function(id_or_name)`, `Description.meter_function
 CLI: `openscope set meter <name>` (for example `dc-voltage`, `resistance`; exit 64 for a name
 the firmware does not list, nothing sent; exit 2 for a refusal), `openscope describe` lists the
 functions, `openscope meter` prints the function name of each reading.
+
+### 9.4 Signal generator over the link (stage-282)
+
+The generator is stock V1.2.0's model (stage-280): DAC channel 2 on PA5, 100 samples per
+cycle, paced by TMR7. 13 waveforms, whole Hz from 1 to 50,000, amplitude 0 to 3.0 V in 0.1 V
+steps, duty 0 to 100 % (it changes Square and Sawtooth only). **There is no offset:** a cycle
+runs from about 0 V (DAC code 20) up to the amplitude, so a sine of amplitude 2.0 V has its
+middle at about 1 V. A later model with an offset appends fields (the length rule).
+
+**`GET_SIGGEN` (`0x2C`, no payload) → `SIGGEN_STATE` (`0x95`).** Payload, little-endian:
+
+```
+u8   version         1
+u8   length          bytes in this payload (16); fields may be appended
+u8   waveform        0..12, the order of section 6
+u32  freq_mHz        the set frequency (whole Hz x 1000)
+u16  amplitude_mVpp  the set amplitude (0.1 V x 100)
+u8   duty_pct
+u8   output_on       the output switch (the LCD ON/OFF)
+u8   owner           0 none (output off), 1 the unit (keys, shell), 2 a host (SET_SIGGEN)
+u32  actual_mHz      the frequency the timer makes; 0 = no signal at the jack
+                     (output off, frequency 0 set at the keys, or an image with no output path)
+```
+
+**`SET_SIGGEN` (`0x2D`): `u8 waveform`, `u32 freq_mHz`, `u16 amplitude_mVpp`, `u8 duty_pct`,
+`u8 output_on` (9 bytes).** All fields every time (a host that changes one field reads
+`GET_SIGGEN` first). The firmware rounds the frequency to whole Hz and the amplitude to 0.1 V
+(half up), clamps the frequency to 1 Hz .. 50 kHz (0 Hz is "no output" in stock: use
+`output_on`), the amplitude to 3.0 V and the duty to 100 %, loads all fields at once (one
+cycle rebuild), and answers `SIGGEN_STATE` with the values in force. The LCD repaints from the
+new values. No flash write. Refusals, after which nothing changes:
+
+* `BAD_LENGTH` (not 9 bytes), `BAD_ARG` for waveform 13 and up or `output_on` above 1 (the
+  provider is not called);
+* `UNSUPPORTED_IN_MODE` outside generator mode (the stage-230 rule of the scope sets; outside
+  generator mode the mode rule below would turn the output off at once).
+
+**Owner and host lease.** Only an off-to-on change sets the owner: `SET_SIGGEN` makes it the
+host, the keys or the shell `siggen on` make it the unit. A change of the other fields while
+the output stays on keeps the owner, so a host that edits a signal turned on at the keys does
+not take it over. Output that a host owns goes off when the link goes quiet: the USB task
+checks on each pass of its loop (10 ms when idle), and the output goes off when no valid frame
+came for 3 s (`ESP_HOST_ACTIVE_MS`, the "PC" badge clock). Output that the unit owns has no
+lease. A program that wants the output on keeps talking to the unit (`GET_SIGGEN` each 1 s is
+enough). The library never sends `SET_SIGGEN` again by itself after a lost port, so after a
+reconnect the output is off until a program asks again.
+
+**Mode rule.** The output goes off when the unit leaves generator mode (MENU, `SET_MODE`, the
+shell mode commands), whoever owns it. Stock may keep it on (fork `4bf87c07`); not checked on
+a stock unit (G-480 in the agent notes).
+
+**DESCRIPTION section 6 "siggen".** Sent after section 5. Left out when the firmware gives no
+waveforms.
+
+```
+u8   output_path     1 = this image drives the jack; 0 = settings only, the output stays off
+u32  freq_min_mHz    1000
+u32  freq_max_mHz    50,000,000
+u32  freq_step_mHz   1000
+u16  amp_max_mVpp    3000
+u16  amp_step_mV     100
+u8   duty_min        0
+u8   duty_max        100
+u8   n               13
+then per waveform:
+u8   id              the SET_SIGGEN argument
+u8   has_duty        1 = the duty changes this waveform (Square, Sawtooth)
+u8   name_len        then char name[name_len]: as the LCD shows it, e.g. "Sine", "Rev Step"
+```
+
+Names have no NUL and are cut to 15 bytes. A later field goes after the list. The section is
+152 bytes (155 with its header) for the 13 names of this tree. A host from before this stage
+skips id 6 (`test_end_to_end.py` runs the stage-086 and stage-272 parsers against the new
+encoder). The output frequency is `100 x` the TMR7 update rate, so above about 37 Hz the step
+between reachable frequencies is about `f^2 / 2.4e6` (10 kHz: 42 Hz); `actual_mHz` shows it.
+
+Host library: `proto.SiggenState`, `proto.SiggenInfo` (`Description.siggen`, `None` for
+older firmware), `Device.siggen()`, `Device.set_siggen(waveform=None, freq_hz=None,
+amp_v=None, duty_pct=None, output_on=None)` (None keeps the unit's value; returns the values
+in force), `proto.parse_quantity()` (`1k`, `2.5`, `100m`). CLI: `openscope siggen` prints the
+generator in words; `openscope siggen set --wave square --freq 1k --amp 3 --duty 50 --on
+[--for S]` (exit 64 for a value the CLI refuses, nothing sent; exit 2 for a refusal of the
+unit). With `--on` the CLI polls `GET_SIGGEN` each 1 s for `S` seconds (default 0 = until
+Ctrl+C), then exits, and the lease turns the output off about 3 s later. There is no
+`--offset`. `openscope describe` lists the limits and the waveforms.

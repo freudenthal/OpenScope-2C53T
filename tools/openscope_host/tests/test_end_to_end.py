@@ -68,6 +68,9 @@ def lib():
         L.shim_set_scope_probe.argtypes = [ctypes.c_int, ctypes.c_int]
         L.shim_set_desc_identity.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
         L.shim_set_desc_meter.argtypes = [ctypes.c_int]
+        L.shim_set_desc_siggen.argtypes = [ctypes.c_int, ctypes.c_int]
+        L.shim_siggen_keys.argtypes = [ctypes.c_int]
+        L.shim_siggen_lease_poll.argtypes = [ctypes.c_uint32]
         _LIB = L
     return _LIB
 
@@ -1032,15 +1035,15 @@ class TestDescription(unittest.TestCase):
         self.assertEqual((d.trigger.code(0), d.trigger.code(-100), d.trigger.record_offset), (128, 4, -28))
         self.assertEqual(d.skipped, ())
         # stage-190: section 7 through the firmware encoder
-        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 2, "guest-coldtrace", "0a1af35-dirty"))
-        self.assertEqual(d.api_level, 2)
+        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 3, "guest-coldtrace", "0a1af35-dirty"))
+        self.assertEqual(d.api_level, 3)
         self.assertEqual(d.identity.usb_serial, "0B41262E6E00")
 
     def test_identity_texts_cut_and_null_through_the_firmware_encoder(self):
         dev = desc_device()
         dev.link.L.shim_set_desc_identity(UNIT1_UID, b"g" * 40, None)
         i = dev.description(refresh=True).identity
-        self.assertEqual((i.target, i.git_rev, i.api_level), ("g" * 31, "", 2))
+        self.assertEqual((i.target, i.git_rev, i.api_level), ("g" * 31, "", 3))
 
     def test_stage086_host_skips_section_7(self):
         old = old_proto("0a1af35")
@@ -1056,7 +1059,7 @@ class TestDescription(unittest.TestCase):
             self.assertEqual(rc, 0, argv)
             self.assertIn("unit ID   0374920E 6E008000 07CC9420 (USB serial 0B41262E6E00)", out)
             self.assertIn("build     guest-coldtrace at git 0a1af35-dirty", out)
-            self.assertIn("API level 2", out)
+            self.assertIn("API level 3", out)
 
     def test_cli_info_on_firmware_without_description(self):
         dev = desc_device()
@@ -1164,7 +1167,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual([f.unit for f in d.meter_functions],
                          ["V", "V", "mA", "A", "mA", "A", "kOhm", "Ohm", "V", "nF", "C"])
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 2)
+        self.assertEqual(d.api_level, 3)
 
     def test_older_hosts_skip_section_5(self):
         raw = meter_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
@@ -1173,7 +1176,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))
         d270 = old_proto("c78f889").parse_description(raw)       # stage-270 library (has section 7)
         self.assertEqual(d270.skipped, (5,))
-        self.assertEqual(d270.identity.api_level, 2)
+        self.assertEqual(d270.identity.api_level, 3)
 
     def test_set_by_name_or_id_reaches_the_provider(self):
         dev = meter_device()
@@ -1256,6 +1259,203 @@ class TestMeterFunction(unittest.TestCase):
         rc, out, _ = run_cli(dev, ["meter"])
         self.assertEqual(rc, 0)
         self.assertIn("1.6232 V   AC Voltage   (normal", out)
+
+
+def siggen_device(mode=2, output_path=1):
+    """desc_device() with sections 5 and 6 (the guest-coldtrace lists) in `mode`."""
+    dev = desc_device()
+    dev.link.L.shim_set_desc_meter(11)
+    dev.link.L.shim_set_desc_siggen(13, output_path)
+    dev.link.L.shim_set_scope_state(mode, 1, 0x10, 0x10, 2, 12490, 0, 0, 0, 0, 0x5A)
+    return dev
+
+
+class TestSiggen(unittest.TestCase):
+    """stage-282 against the real esp_comm.c: GET_SIGGEN, SET_SIGGEN, section 6, CLI."""
+
+    def test_section_6_through_the_firmware_encoder(self):
+        d = siggen_device().description()
+        g = d.siggen
+        self.assertTrue(g.output_path)
+        self.assertEqual(len(g.waveforms), 13)
+        self.assertEqual([w.id for w in g.waveforms], list(range(13)))
+        self.assertEqual([w.name for w in g.waveforms if w.has_duty], ["Square", "Sawtooth"])
+        self.assertEqual((g.freq_min_mhz, g.freq_max_mhz, g.freq_step_mhz), (1000, 50_000_000, 1000))
+        self.assertEqual((g.amp_max_mvpp, g.amp_step_mv, g.duty_min, g.duty_max), (3000, 100, 0, 100))
+        self.assertEqual(d.skipped, ())
+        self.assertEqual(d.api_level, 3)
+
+    def test_older_hosts_skip_section_6(self):
+        raw = siggen_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
+        d272 = old_proto("7c6df335").parse_description(raw)      # stage-272 library (has section 5)
+        self.assertEqual(d272.skipped, (6,))
+        self.assertEqual(len(d272.meter_functions), 11)
+        self.assertEqual(d272.identity.api_level, 3)
+        d086 = old_proto("0a1af35").parse_description(raw)       # stage-086 library
+        self.assertEqual(d086.skipped, (7, 5, 6))
+        self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))
+
+    def test_set_round_trip_values_in_force(self):
+        dev = siggen_device()
+        st = dev.set_siggen("square", 1000, 3.0, 50, True)
+        self.assertEqual((st.waveform, st.freq_hz, st.amplitude_v, st.duty_pct), (1, 1000.0, 3.0, 50))
+        self.assertTrue(st.output_on)
+        self.assertEqual(st.owner, proto.SIGGEN_OWNER_HOST)
+        self.assertEqual(st.actual_hz, 1000.04)
+        self.assertEqual(dev.siggen(), st)
+        L = dev.link.L
+        self.assertEqual([L.shim_last_ctrl(i) for i in range(6)], [8, 1, 1_000_000, 3000, 50, 1])
+
+    def test_out_of_range_comes_back_clamped(self):
+        dev = siggen_device()
+        st = dev.set_siggen("sine", 60_000, 3.3, 150, True)
+        self.assertEqual((st.freq_hz, st.amplitude_v, st.duty_pct), (50_000.0, 3.0, 100))
+        st = dev.set_siggen(freq_hz=0.4, amp_v=0.049)
+        self.assertEqual((st.freq_hz, st.amplitude_v), (1.0, 0.0))
+        st = dev.set_siggen(freq_hz=2.5, amp_v=1.25)
+        self.assertEqual((st.freq_hz, st.amplitude_v), (3.0, 1.3))          # round half up
+
+    def test_omitted_fields_keep_the_units_values(self):
+        dev = siggen_device()
+        dev.set_siggen("rev-step", 440, 2.0, 30, False)
+        st = dev.set_siggen(freq_hz=880)
+        self.assertEqual((st.waveform, st.freq_hz, st.amplitude_v, st.duty_pct, st.output_on),
+                         (6, 880.0, 2.0, 30, False))
+
+    def test_refusals_change_nothing(self):
+        dev = siggen_device()
+        before = dev.set_siggen("sine", 1000, 2.0, 50, False)
+        L = dev.link.L
+        calls = L.shim_ctrl_calls()
+        for payload in (bytes([13]) + bytes(8), bytes([0]) + bytes(7) + b"\x02", bytes(8), bytes(10)):
+            with self.assertRaises(Nak):
+                dev.request(proto.CMD_SET_SIGGEN, payload, expect=(proto.RSP_SIGGEN_STATE,))
+        self.assertEqual(L.shim_ctrl_calls(), calls)                 # the provider never saw them
+        L.shim_set_scope_state(0, 1, 0x10, 0x10, 2, 12490, 0, 0, 0, 0, 0x5A)     # scope mode
+        with self.assertRaises(Nak) as e:
+            dev.set_siggen("square", 5000, 3.0, 50, True)
+        self.assertEqual(proto.ERRORS[e.exception.code], "UNSUPPORTED_IN_MODE")
+        self.assertEqual(dev.siggen(), before)
+        with self.assertRaisesRegex(ValueError, "waveform 'triangle': one of sine, square"):
+            dev.set_siggen("triangle")
+
+    def test_set_siggen_is_never_resent_after_a_lost_port(self):
+        from openscope.device import IDEMPOTENT
+        self.assertNotIn(proto.CMD_SET_SIGGEN, IDEMPOTENT)
+        self.assertIn(proto.CMD_GET_SIGGEN, IDEMPOTENT)
+        dev = siggen_device()
+        dev.description()                                           # cached: SET is the next request
+        dev.link.fail_next_read_after_write = True
+        with self.assertRaisesRegex(DeviceError, "not re-sending"):
+            dev.set_siggen("sine", 1000, 2.0, 50, True)
+        self.assertEqual(dev.link.L.shim_ctrl_calls(), 1)           # sent once, not again
+
+    def test_lease_and_owner_through_the_firmware_clock(self):
+        dev = siggen_device()
+        L = dev.link.L
+        dev.set_siggen("sine", 1000, 2.0, 50, True)                 # frames at FakeLink's clock
+        now = dev.link.now
+        self.assertEqual(L.shim_siggen_lease_poll(now + 2000), 0)   # link active: stays
+        self.assertEqual(L.shim_siggen_lease_poll(now + 3000), 1)   # 3 s quiet: off
+        self.assertEqual(dev.siggen().output_on, False)
+        L.shim_siggen_keys(1)                                       # on at the unit
+        self.assertEqual(L.shim_siggen_lease_poll(dev.link.now + 60_000), 0)
+        st = dev.set_siggen(freq_hz=2000)                           # a host edit keeps the unit's
+        self.assertEqual(st.owner, proto.SIGGEN_OWNER_UNIT)
+        self.assertEqual(L.shim_siggen_lease_poll(dev.link.now + 60_000), 0)
+
+    def test_cli_siggen_prints_words(self):
+        dev = siggen_device()
+        dev.set_siggen("square", 1000, 3.0, 50, False)
+        rc, out, _ = run_cli(dev, ["siggen"])
+        self.assertEqual(rc, 0)
+        self.assertIn("generator Square, 1 kHz, 3 Vpp (0 V to 3 V), duty 50 %", out)
+        self.assertIn("output    OFF", out)
+        self.assertNotIn("0x", out)
+        dev.link.L.shim_siggen_keys(1)
+        rc, out, _ = run_cli(dev, ["siggen"])
+        self.assertIn("output    ON (turned on at the unit: stays on with no host)", out)
+        self.assertIn("1.00004 kHz from the timer", out)
+        dev.set_siggen("sine")
+        rc, out, _ = run_cli(dev, ["siggen"])
+        self.assertIn("generator Sine, 1 kHz, 3 Vpp (0 V to 3 V)\n", out)   # no duty for sine
+
+    def test_cli_set_holds_then_releases(self):
+        dev = siggen_device()
+        clock = [100.0]
+        polls = []
+
+        def sleep(s):
+            clock[0] += s
+            polls.append(s)
+        with mock.patch.object(cli, "_sleep", sleep), mock.patch.object(cli, "_now", lambda: clock[0]):
+            rc, out, err = run_cli(dev, ["siggen", "set", "--wave", "square", "--freq", "1k",
+                                         "--amp", "3", "--duty", "50", "--on", "--for", "3.5"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("output    ON (turned on by a host: off about 3 s after the link goes quiet)", out)
+        self.assertIn("holding   polling the unit each 1 s for 3.5 s", out)
+        self.assertIn("released  stopped polling", out)
+        self.assertEqual(polls, [1.0, 1.0, 1.0, 0.5])                # each 1 s, then the rest
+        self.assertEqual(dev.link.L.shim_last_ctrl(0), 8)
+
+    def test_cli_set_stops_when_the_unit_turns_it_off(self):
+        dev = siggen_device()
+        L = dev.link.L
+
+        def sleep(_s):
+            L.shim_siggen_keys(0)                                   # the user presses the key
+        with mock.patch.object(cli, "_sleep", sleep):
+            rc, _, err = run_cli(dev, ["siggen", "set", "--on"])
+        self.assertEqual(rc, cli.EXIT_DEVICE_ERROR)
+        self.assertIn("went OFF at the unit", err)
+
+    def test_cli_off_and_unit_owned_do_not_hold(self):
+        dev = siggen_device()
+        dev.link.L.shim_siggen_keys(1)
+        with mock.patch.object(cli, "_sleep", side_effect=AssertionError("held")):
+            rc, out, _ = run_cli(dev, ["siggen", "set", "--freq", "2.5k", "--on"])
+            self.assertEqual(rc, 0)
+            self.assertIn("turned on at the unit", out)
+            rc, out, _ = run_cli(dev, ["siggen", "set", "--off"])
+            self.assertEqual(rc, 0)
+            self.assertIn("output    OFF", out)
+
+    def test_cli_in_scope_mode_exits_2_nothing_changes(self):
+        dev = siggen_device(mode=0)
+        before = dev.siggen()
+        rc, _, err = run_cli(dev, ["siggen", "set", "--wave", "square", "--freq", "1k", "--on"])
+        self.assertEqual(rc, cli.EXIT_DEVICE_ERROR)
+        self.assertIn("UNSUPPORTED_IN_MODE: the unit is not in signal generator mode", err)
+        self.assertEqual(dev.siggen(), before)
+
+    def test_cli_values_checked_before_sending(self):
+        dev = siggen_device()
+        calls = dev.link.L.shim_ctrl_calls()
+        for argv in (["siggen", "set", "--wave", "triangle"], ["siggen", "set", "--freq", "1q"],
+                     ["siggen", "set", "--freq", "-1"], ["siggen", "set", "--amp", "70"],
+                     ["siggen", "set", "--duty", "300"], ["siggen", "set", "--for", "3"],
+                     ["siggen", "set", "--off", "--for", "3"], ["siggen", "--freq", "1k"],
+                     ["siggen", "set", "--on", "--for", "-1"]):
+            rc, _, err = run_cli(dev, argv)
+            self.assertEqual(rc, cli.EXIT_USAGE, argv)
+        self.assertEqual(dev.link.L.shim_ctrl_calls(), calls)
+
+    def test_cli_describe_lists_the_waveforms_and_old_firmware(self):
+        rc, out, _ = run_cli(siggen_device(), ["describe"])
+        self.assertEqual(rc, 0)
+        self.assertIn("siggen    1 Hz .. 50 kHz in 1 Hz steps; amplitude 0 .. 3 Vpp in 0.1 V steps, "
+                      "from 0 V (no offset); duty 0 .. 100 %", out)
+        rows = [x.split() for x in out.splitlines() if x.startswith("  ") and len(x.split()) == 3
+                and x.split()[1] in ("yes", "-")]
+        self.assertEqual(len(rows), 13)
+        self.assertEqual(rows[6], ["rev-step", "-", "6"])
+        rc, out, _ = run_cli(siggen_device(output_path=0), ["describe"])
+        self.assertIn("THIS IMAGE HAS NO OUTPUT PATH", out)
+        rc, out, _ = run_cli(desc_device(), ["describe"])    # the shim is one global: reset
+        self.assertIn("siggen    not reported (firmware before stage-282)", out)
+        rc, _, err = run_cli(desc_device(), ["siggen"])
+        self.assertEqual(rc, cli.EXIT_DEVICE_ERROR)
+        self.assertIn("needs stage-282 firmware", err)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@
 #endif
 #include "scope_trigger.h"
 #include "signal_gen.h"
+#include "siggen_link.h"
 #include "dac_output.h"
 #include "fpga.h"
 #include "lcd.h"
@@ -7913,9 +7914,13 @@ static void cmd_spi3_probe(void)
                      (GPIOC->idt & (1 << 6)) ? 1 : 0);
 }
 
+/* stage-282: host-owned outputs the lease turned off since boot. */
+static uint32_t remote_siggen_lease_offs;
+
 #if defined(FPGA_SIGGEN_DAC2) && FPGA_SIGGEN_DAC2
 /* ── siggen — signal generator state + the registers behind it ─────────
- * guest-coldtrace-siggen only (stage-280; stage-282 keeps or removes it).
+ * Every image with the output path (stage-282 kept it after the fold, for
+ * bench use). `on` here is the unit's: no host lease (siggen_link.h).
  * Bench check for parity G1/G3/G4: every field the stock SWD session read
  * (TMR7 DIV/PR/CTRL1, DAC CTRL both halves, DMA2 ch4, flex select, PA5
  * mode) printed next to what we asked for, so a GEN-lead -> CH2 capture
@@ -7929,11 +7934,15 @@ static void siggen_print_state(void)
     uint32_t clk = dac_output_timer_clock_hz();
     bool st_ok = siggen_timing_stock(c->frequency_hz, clk, &st);
 
-    usb_debug_printf("siggen: %s wave=%u(%s) freq=%lu Hz amp=%u.%u V duty=%u%%\r\n",
+    static const char *const owners[] = { "none", "unit", "host" };
+    const uint8_t own = siggen_owner();
+    usb_debug_printf("siggen: %s wave=%u(%s) freq=%lu Hz amp=%u.%u V duty=%u%% owner=%s lease_offs=%lu\r\n",
                      run ? "ON" : (c->output_enabled ? "OFF(freq 0)" : "OFF"),
                      c->waveform, siggen_wave_name(c->waveform),
                      (unsigned long)c->frequency_hz,
-                     c->amplitude_dv / 10u, c->amplitude_dv % 10u, c->duty_pct);
+                     c->amplitude_dv / 10u, c->amplitude_dv % 10u, c->duty_pct,
+                     own <= SIGGEN_OWNER_HOST ? owners[own] : "?",
+                     (unsigned long)remote_siggen_lease_offs);
     if (run)
         usb_debug_printf("  timing: clk=%lu DIV=%u PR=%u -> %lu.%03lu Hz (stock DIV=%u PR=%u -> %lu.%03lu Hz)\r\n",
                          (unsigned long)clk, t.div, t.pr,
@@ -8150,10 +8159,10 @@ static void cmd_faulttest(const char *args)
 }
 #endif /* FAULT_SELFTEST == 2 */
 
-#if defined(FPGA_SIGGEN_DAC2) && FPGA_SIGGEN_DAC2
+#if defined(FPGA_SIGGEN_PROBE) && FPGA_SIGGEN_PROBE
 /* ── dac2 — stage-280 bench probe: a static DAC channel 2 level on PA5 ──
- * guest-coldtrace-siggen only. Stock V1.2.0 drives the generator from DAC2
- * (data 0x40007414) through DMA2 channel 4 and TMR7 (master init 0x0802C9E2,
+ * guest-coldtrace-siggen only (FPGA_SIGGEN_PROBE, stage-282). Stock V1.2.0
+ * drives the generator from DAC2 (data 0x40007414) through DMA2 channel 4 and TMR7 (master init 0x0802C9E2,
  * apply 0x08029D40). This command checks the jack with a static level before
  * any generator code depends on it. It writes only the channel-2 half of
  * DAC_CTRL (bits 16-31), with interrupts masked around the read-modify-write:
@@ -8202,7 +8211,7 @@ static void cmd_dac2(const char *args)
     usb_debug_printf("dac2: code %lu, DAC_CTRL=0x%08lx D2ODT=%lu\r\n", code,
                      (unsigned long)D2_CTRL, (unsigned long)(D2_DOR2 & 0x0FFFu));
 }
-#endif /* FPGA_SIGGEN_DAC2 */
+#endif /* FPGA_SIGGEN_PROBE */
 
 /* ── fwload / fwstat / fwapply — image loading over this shell ──────────
  * The state machine and every flash touch live in fw_loader.c; these
@@ -8623,7 +8632,7 @@ static const shell_cmd_t shell_cmds[] = {
     CMD_A("faulttest", cmd_faulttest, SC_NEEDARGS,
           "faulttest <1-5> [delay_s]       TEST IMAGE: 1 fault 2 stack 3 stall 4 malloc 5 battery\r\n"),
 #endif
-#if defined(FPGA_SIGGEN_DAC2) && FPGA_SIGGEN_DAC2
+#if defined(FPGA_SIGGEN_PROBE) && FPGA_SIGGEN_PROBE
     CMD_A("dac2", cmd_dac2, 0,
           "dac2 [0-4095]                   BENCH: static DAC2 level on PA5 (no arg: state)\r\n"),
 #endif
@@ -8668,7 +8677,8 @@ static const shell_cmd_t shell_cmds[] = {
     CMD_A("siggen", cmd_siggen, 0,
           "siggen [wave N] [freq HZ] [amp DV] [duty PCT] [on|off] [dump]\r\n"
           "  Signal generator (DAC2/PA5): wave 0..12, freq 0..50000 (0 = off),\r\n"
-          "  amp 0..30 = 0.0..3.0 V, duty 0..100; prints TMR7/DAC/DMA2 ch4 state\r\n"),
+          "  amp 0..30 = 0.0..3.0 V, duty 0..100; prints TMR7/DAC/DMA2 ch4 state.\r\n"
+          "  `on` here has no host lease; a host uses SET_SIGGEN (`openscope siggen`)\r\n"),
 #endif
     CMD_A("trig", cmd_scope_trig, SC_NEEDARGS,
           "trig raw <0-4095>               Write DAC1 (PA4) directly + sw trigger\r\n" "trig <range> <level>            Scope trigger DAC: range 0-9, level -100..100\r\n"),
@@ -9391,6 +9401,20 @@ static void remote_description(esp_description_t *o)
         o->meter_name[f]   = meter_submode_name(f);
         o->meter_unit[f]   = meter_submode_unit(f);
     }
+    /* stage-282: section 6, from the generator's own limits and names */
+    o->siggen_n             = ESP_SIGGEN_WAVEFORMS;
+    o->siggen_output_path   = SIGGEN_HW ? 1u : 0u;
+    o->siggen_freq_min_mhz  = SIGGEN_LINK_FREQ_MIN_HZ * 1000u;
+    o->siggen_freq_max_mhz  = SIGGEN_FREQ_MAX_HZ * 1000u;
+    o->siggen_freq_step_mhz = 1000u;
+    o->siggen_amp_max_mvpp  = (uint16_t)(SIGGEN_AMP_MAX_DV * 100u);
+    o->siggen_amp_step_mv   = 100u;
+    o->siggen_duty_min      = 0u;
+    o->siggen_duty_max      = SIGGEN_DUTY_MAX;
+    for (uint8_t w = 0; w < ESP_SIGGEN_WAVEFORMS; w++) {
+        o->siggen_has_duty[w] = siggen_wave_uses_duty(w) ? 1u : 0u;
+        o->siggen_name[w]     = siggen_wave_name(w);
+    }
 }
 
 /* The same write the probe menu rows and the PRM-key cycle make: the field in
@@ -9429,6 +9453,62 @@ static esp_ctrl_result_t remote_set_meter_function(uint8_t f)
     return ESP_CTRL_OK;
 }
 
+/* ─── Signal generator over the link (stage-282) ───
+ * The link's calls run on this task (priority 2); the key task (priority 4)
+ * calls the setters too. The scheduler is suspended around each link call,
+ * so a key press cannot run in the middle of a configure or of a read of the
+ * state; the key task's own calls are not preempted by this task. */
+_Static_assert((int)SIGGEN_WAVEFORM_COUNT == (int)ESP_SIGGEN_WAVEFORMS, "one waveform list");
+_Static_assert(SIGGEN_FREQ_MAX_HZ <= 4294967u, "freq_max_mhz fits a u32");
+
+static void remote_get_siggen(esp_siggen_state_t *o)
+{
+    siggen_timing_t t;
+    vTaskSuspendAll();
+    const siggen_config_t *c = siggen_get_config();
+    o->waveform   = c->waveform;
+    o->freq_mhz   = c->frequency_hz * 1000u;
+    o->amp_mvpp   = (uint16_t)(c->amplitude_dv * 100u);
+    o->duty_pct   = c->duty_pct;
+    o->output_on  = c->output_enabled;
+    o->owner      = siggen_owner();
+    o->actual_mhz = siggen_get_timing(&t) ? t.actual_mhz : 0u;
+    (void)xTaskResumeAll();
+}
+
+/* Generator mode only (the stage-230 rule for the scope sets): outside it
+ * the mode rule would turn the output off at once anyway. The LCD repaints
+ * from the new config (main.c siggen_ui_epoch()). No flash write. */
+static esp_ctrl_result_t remote_set_siggen(const esp_siggen_set_t *r)
+{
+    siggen_config_t want;
+    if (current_mode != MODE_SIGNAL_GEN)
+        return ESP_CTRL_WRONG_MODE;
+    want.waveform       = r->waveform;
+    want.frequency_hz   = siggen_link_hz(r->freq_mhz, SIGGEN_FREQ_MAX_HZ);
+    want.amplitude_dv   = siggen_link_dv(r->amp_mvpp, SIGGEN_AMP_MAX_DV);
+    want.duty_pct       = siggen_link_duty(r->duty_pct, SIGGEN_DUTY_MAX);
+    want.output_enabled = r->output_on;
+    vTaskSuspendAll();
+    siggen_configure(&want, SIGGEN_OWNER_HOST);
+    (void)xTaskResumeAll();
+    return ESP_CTRL_OK;
+}
+
+/* The host lease, each pass of this task's loop (10 ms when idle; the
+ * longest block is SET_MODE's key wait, < 5 s): host-owned output goes off
+ * when no valid frame came for ESP_HOST_ACTIVE_MS. */
+static void remote_siggen_lease_poll(void)
+{
+    const bool active = esp_comm_host_active((uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS);
+    vTaskSuspendAll();
+    if (siggen_lease_expired(siggen_get_config()->output_enabled, siggen_owner(), active)) {
+        siggen_enable_by(false, SIGGEN_OWNER_HOST);
+        remote_siggen_lease_offs++;
+    }
+    (void)xTaskResumeAll();
+}
+
 static const esp_control_ops_t remote_control = {
     .get_state       = remote_scope_state,
     .set_mode        = remote_set_mode,
@@ -9439,6 +9519,8 @@ static const esp_control_ops_t remote_control = {
     .get_description = remote_description,
     .set_probe       = remote_set_probe,
     .set_meter_function = remote_set_meter_function,
+    .get_siggen      = remote_get_siggen,
+    .set_siggen      = remote_set_siggen,
 };
 
 static void remote_to_shell(const uint8_t *data, uint16_t len, void *ctx)
@@ -9719,6 +9801,8 @@ static void vUsbDebugTask(void *pvParameters)
 #else
         (void)rx_buf; (void)usb_banner_sent; (void)usb_rx_seen; (void)usb_dtr_prev;
 #endif
+
+        remote_siggen_lease_poll();     /* stage-282: host output off when the link is quiet */
 
         /* Age the fw_loader RX-silence timeout, and report if it fires —
          * the poll is what turns a wedged transfer back into a live shell. */

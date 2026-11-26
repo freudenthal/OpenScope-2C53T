@@ -41,6 +41,8 @@ CMD_SET_METER_MODE = 0x28      # stage-272: u8 function (description section 5)
 CMD_RUN_STOP = 0x29
 CMD_GET_DESCRIPTION = 0x2A     # stage-086
 CMD_SET_PROBE = 0x2B
+CMD_GET_SIGGEN = 0x2C          # stage-282: -> SIGGEN_STATE
+CMD_SET_SIGGEN = 0x2D          # stage-282: 9 B -> SIGGEN_STATE (values in force)
 
 # Device -> host
 RSP_ACK = 0x81
@@ -51,6 +53,7 @@ RSP_METER_FRAME = 0x90
 RSP_WAVEFORM_FRAME = 0x91
 RSP_SCOPE_STATE = 0x92
 RSP_DESCRIPTION = 0x94
+RSP_SIGGEN_STATE = 0x95        # stage-282
 
 ERRORS = {
     0x01: "UNKNOWN_CMD",
@@ -688,14 +691,127 @@ def parse_scope_state(payload: bytes) -> ScopeState:
                       tlevel, rate, tcode, cpd, tuple(chans), probe)
 
 
+# ── Signal generator (stage-282): GET_SIGGEN / SET_SIGGEN -> 0x95 ─────────
+# Layout: firmware/src/drivers/esp_comm.h ("Signal generator"). The stock
+# model: 13 waveforms, whole Hz, 0.1 V amplitude steps, duty for Square and
+# Sawtooth only, NO offset (a cycle runs from ~0 V up to the amplitude).
+SIGGEN_STATE_VERSION = 1
+SIGGEN_STATE = struct.Struct("<BBBIHBBBI")      # 16 bytes
+SIGGEN_OWNERS = {0: "none", 1: "unit", 2: "host"}
+SIGGEN_OWNER_NONE, SIGGEN_OWNER_UNIT, SIGGEN_OWNER_HOST = 0, 1, 2
+SIGGEN_WAVEFORMS_MAX = 13           # ESP_SIGGEN_WAVEFORMS: ids 0..12 on the wire
+_SET_SIGGEN = struct.Struct("<BIHBB")           # 9 bytes
+
+
+@dataclass(frozen=True)
+class SiggenState:
+    """The generator as the firmware holds it, after its own rounding and
+    clamping (GET_SIGGEN, and the reply to SET_SIGGEN)."""
+    version: int
+    waveform: int
+    freq_mhz: int                   # the set frequency (whole Hz x 1000)
+    amp_mvpp: int                   # the set amplitude (0.1 V x 100)
+    duty_pct: int
+    output_on: bool                 # the output switch (LCD ON/OFF)
+    owner: int                      # SIGGEN_OWNER_*: none (off), unit (keys, shell), host
+    actual_mhz: int                 # what the timer makes; 0 = no signal at the jack
+
+    @property
+    def freq_hz(self) -> float:
+        return self.freq_mhz / 1000.0
+
+    @property
+    def amplitude_v(self) -> float:
+        return self.amp_mvpp / 1000.0
+
+    @property
+    def actual_hz(self) -> float:
+        return self.actual_mhz / 1000.0
+
+    @property
+    def owner_name(self) -> str:
+        return SIGGEN_OWNERS.get(self.owner, f"?{self.owner}")
+
+    @property
+    def host_owned(self) -> bool:
+        """True: a host turned it on, so it goes off when the link goes quiet."""
+        return self.output_on and self.owner == SIGGEN_OWNER_HOST
+
+
+def parse_siggen_state(payload: bytes) -> SiggenState:
+    if len(payload) < 2:
+        raise ProtocolError(f"SIGGEN_STATE too short: {len(payload)} B")
+    ver, length = payload[0], payload[1]
+    if ver != SIGGEN_STATE_VERSION:
+        raise ProtocolError(f"SIGGEN_STATE v{ver}, this tool reads v{SIGGEN_STATE_VERSION}")
+    if length != len(payload) or length < SIGGEN_STATE.size:
+        raise ProtocolError(f"SIGGEN_STATE length byte {length}, payload {len(payload)} B, "
+                            f"need >= {SIGGEN_STATE.size}")
+    (_, _, wave, fmhz, amv, duty, on, owner, act) = SIGGEN_STATE.unpack_from(payload)
+    return SiggenState(ver, wave, fmhz, amv, duty, bool(on), owner if on else SIGGEN_OWNER_NONE, act)
+
+
+def encode_siggen_state(s: SiggenState) -> bytes:
+    """The inverse of parse_siggen_state() (tests)."""
+    return SIGGEN_STATE.pack(SIGGEN_STATE_VERSION, SIGGEN_STATE.size, s.waveform, s.freq_mhz,
+                             s.amp_mvpp, s.duty_pct, 1 if s.output_on else 0, s.owner, s.actual_mhz)
+
+
+def payload_set_siggen(waveform: int, freq_mhz: int, amp_mvpp: int, duty_pct: int,
+                       output_on: bool) -> bytes:
+    """Only the wire ranges are checked here: values past the generator's
+    limits are sent, and the reply shows what the firmware clamped them to."""
+    def u(v, bits, what):
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < (1 << bits):
+            raise ValueError(f"{what} {v!r}: 0..{(1 << bits) - 1}")
+        return v
+    if isinstance(waveform, bool) or not isinstance(waveform, int) \
+            or not 0 <= waveform < SIGGEN_WAVEFORMS_MAX:
+        raise ValueError(f"waveform {waveform!r}: 0..{SIGGEN_WAVEFORMS_MAX - 1}")
+    return _SET_SIGGEN.pack(waveform, u(freq_mhz, 32, "frequency (mHz)"),
+                            u(amp_mvpp, 16, "amplitude (mVpp)"), u(duty_pct, 8, "duty (%)"),
+                            1 if output_on else 0)
+
+
+_SI = {"": 1.0, "k": 1e3, "K": 1e3, "M": 1e6, "m": 1e-3, "u": 1e-6}
+
+
+def parse_quantity(text: str, unit: str = "") -> float:
+    """'1k' -> 1000.0, '2.5' -> 2.5, '100m' -> 0.1, '1kHz' / '2V' with
+    unit='Hz' / 'V'. ValueError for anything else."""
+    t = str(text).strip()
+    if unit and t.lower().endswith(unit.lower()):
+        t = t[:-len(unit)].strip()
+    suffix = t[-1:] if t[-1:] in _SI and t[-1:] != "" and not t[-1:].isdigit() else ""
+    num = t[:-1] if suffix else t
+    try:
+        v = float(num)
+    except ValueError:
+        raise ValueError(f"{text!r}: a number with an optional k, M, m or u suffix "
+                         f"(for example 1k, 2.5, 100m)") from None
+    if v != v or v in (float("inf"), float("-inf")):
+        raise ValueError(f"{text!r}: not a finite number")
+    return v * _SI[suffix]
+
+
+def format_hz(hz: float) -> str:
+    for unit, k in (("MHz", 1e6), ("kHz", 1e3)):
+        if hz >= k:
+            return f"{hz / k:.6g} {unit}"
+    return f"{hz:.6g} Hz"
+
+
 # ── Device description (stage-086): GET_DESCRIPTION -> 0x94 ───────────────
 # Layout: firmware/src/drivers/esp_comm.h ("Device description"). Version byte,
 # then sections (u8 id, u16 len, data). An unknown section id is skipped, so
 # later firmware can append sections without a version change.
 DESCRIPTION_VERSION = 1
 DESC_SEC_TIMEBASE, DESC_SEC_RANGES, DESC_SEC_TRIGGER, DESC_SEC_PROBE = 1, 2, 3, 4
-DESC_SEC_IDENTITY = 7       # stage-190; 6 is kept for the generator
+DESC_SEC_IDENTITY = 7       # stage-190
 DESC_SEC_METER = 5          # stage-272 (sent after section 7)
+DESC_SEC_SIGGEN = 6         # stage-282 (sent after section 5)
+DESC_SIGGEN_NAME_MAX = 15
+_DESC_SIGGEN_FIXED = struct.Struct("<BIIIHHBBB")    # output_path .. duty_max, n: 20 bytes
 DESC_METER_NAME_MAX = 15    # name and unit bytes, as the firmware cuts them
 DESC_METER_UNIT_MAX = 7
 DESC_UID_LEN = 12
@@ -784,6 +900,57 @@ class MeterFunction:
 
 
 @dataclass(frozen=True)
+class SiggenWaveform:
+    """DESCRIPTION section 6 (stage-282): one waveform of the generator."""
+    id: int                         # the SET_SIGGEN argument and SiggenState.waveform
+    has_duty: bool                  # the duty setting changes this waveform
+    name: str                       # as the LCD shows it, e.g. "Sine", "Rev Step"
+
+    @property
+    def key(self) -> str:
+        return meter_key(self.name)
+
+    @property
+    def cli_name(self) -> str:
+        """'Rev Step' -> 'rev-step'."""
+        return "-".join(self.name.lower().split())
+
+
+@dataclass(frozen=True)
+class SiggenInfo:
+    """DESCRIPTION section 6 (stage-282): the generator's limits and waveforms."""
+    output_path: bool               # False: settings only, this image never drives the jack
+    freq_min_mhz: int
+    freq_max_mhz: int
+    freq_step_mhz: int
+    amp_max_mvpp: int
+    amp_step_mv: int
+    duty_min: int
+    duty_max: int
+    waveforms: Tuple[SiggenWaveform, ...] = ()
+
+    def waveform(self, id_or_name) -> SiggenWaveform:
+        """By id (int or '1') or by name (case, '-', '_' and spaces ignored).
+        ValueError names the choices."""
+        if isinstance(id_or_name, int) and not isinstance(id_or_name, bool):
+            want_id: Optional[int] = id_or_name
+        else:
+            s = str(id_or_name).strip()
+            want_id = int(s) if s.isdigit() else None
+        for w in self.waveforms:
+            if (w.id == want_id) if want_id is not None else (w.key == meter_key(id_or_name)):
+                return w
+        raise ValueError(f"waveform {id_or_name!r}: one of "
+                         + ", ".join(w.cli_name for w in self.waveforms))
+
+    def waveform_name(self, wid: int) -> str:
+        for w in self.waveforms:
+            if w.id == wid:
+                return w.name
+        return f"waveform {wid}"
+
+
+@dataclass(frozen=True)
 class Description:
     """The unit's fixed tables, in one request. Volts are at the BNC: the
     probe factor is a separate field and is applied by volts_per_div()."""
@@ -797,6 +964,7 @@ class Description:
     skipped: Tuple[int, ...] = ()                    # section ids this tool does not know
     identity: Optional[Identity] = None              # section 7; None = firmware before stage-190
     meter_functions: Tuple[MeterFunction, ...] = ()  # section 5; () = firmware before stage-272
+    siggen: Optional[SiggenInfo] = None              # section 6; None = firmware before stage-282
 
     @property
     def api_level(self) -> int:
@@ -938,6 +1106,23 @@ def _parse_meter(data: bytes) -> Tuple[MeterFunction, ...]:
     return tuple(out)
 
 
+def _parse_siggen(data: bytes) -> SiggenInfo:
+    if len(data) < _DESC_SIGGEN_FIXED.size:
+        raise ProtocolError("DESCRIPTION siggen section too short")
+    (path, fmin, fmax, fstep, amax, astep, dmin, dmax, n) = _DESC_SIGGEN_FIXED.unpack_from(data)
+    pos, out = _DESC_SIGGEN_FIXED.size, []
+    for _ in range(n):
+        if pos + 3 > len(data):
+            raise ProtocolError(f"DESCRIPTION siggen section: {n} waveforms do not fit in {len(data)} B")
+        wid, has_duty, ln = data[pos], data[pos + 1], data[pos + 2]
+        raw = data[pos + 3:pos + 3 + ln]
+        if len(raw) != ln:
+            raise ProtocolError(f"DESCRIPTION siggen section: name of {ln} B does not fit")
+        pos += 3 + ln
+        out.append(SiggenWaveform(wid, bool(has_duty), raw.decode("ascii", "replace")))
+    return SiggenInfo(bool(path), fmin, fmax, fstep, amax, astep, dmin, dmax, tuple(out))
+
+
 def parse_description(payload: bytes) -> Description:
     if not payload:
         raise ProtocolError("DESCRIPTION is empty")
@@ -984,6 +1169,8 @@ def parse_description(payload: bytes) -> Description:
             f["identity"] = _parse_identity(data)
         elif sid == DESC_SEC_METER:
             f["meter_functions"] = _parse_meter(data)
+        elif sid == DESC_SEC_SIGGEN:
+            f["siggen"] = _parse_siggen(data)
         else:
             skipped.append(sid)
     f["skipped"] = tuple(skipped)
@@ -1028,6 +1215,16 @@ def encode_description(d: Description) -> bytes:
             unit = m.unit.encode("ascii")[:DESC_METER_UNIT_MAX]
             body += bytes([m.id, 1 if m.usable else 0, len(name)]) + name + bytes([len(unit)]) + unit
         section(DESC_SEC_METER, bytes(body))
+    if d.siggen is not None:
+        g = d.siggen
+        body = bytearray(_DESC_SIGGEN_FIXED.pack(1 if g.output_path else 0, g.freq_min_mhz,
+                                                 g.freq_max_mhz, g.freq_step_mhz, g.amp_max_mvpp,
+                                                 g.amp_step_mv, g.duty_min, g.duty_max,
+                                                 len(g.waveforms)))
+        for w in g.waveforms:
+            name = w.name.encode("ascii")[:DESC_SIGGEN_NAME_MAX]
+            body += bytes([w.id, 1 if w.has_duty else 0, len(name)]) + name
+        section(DESC_SEC_SIGGEN, bytes(body))
     return bytes(out)
 
 
@@ -1059,6 +1256,10 @@ NAK_HINTS = {
 NAK_HINTS_BY_CMD = {
     (CMD_SET_METER_MODE, "UNSUPPORTED_IN_MODE"):
         "the unit is not in meter mode (`openscope set mode meter` first); nothing changed",
+    (CMD_SET_SIGGEN, "UNSUPPORTED_IN_MODE"):
+        "the unit is not in signal generator mode (`openscope set mode siggen` first); nothing changed",
+    (CMD_SET_SIGGEN, "BAD_ARG"):
+        "unknown waveform id (`openscope describe` lists them); nothing changed",
     (CMD_SET_METER_MODE, "BAD_ARG"):
         "this function is not usable on this firmware (not bench-checked; `openscope describe` "
         "lists the usable ones; the unit's Function key still reaches it); nothing changed",

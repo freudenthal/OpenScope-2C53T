@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "esp_comm.h"
+#include "siggen_link.h"
 
 static uint8_t tx[65536]; static uint32_t tx_n;
 static uint8_t sh[65536]; static uint32_t sh_n;
@@ -86,8 +87,62 @@ static esp_ctrl_result_t c_meter_fn(uint8_t f)
     mt.submode = f;
     return ESP_CTRL_OK;
 }
+/* stage-282: the generator as usb_debug.c answers it (which = 8): generator
+ * mode only, the siggen_link.h conversions and owner rule, the stock limits.
+ * ctrl_result != 0 overrides the answer. actual = set frequency + 40 mHz
+ * while on (a timer quantisation stand-in). */
+static esp_siggen_state_t sg;
+static void c_get_siggen(esp_siggen_state_t *o) { *o = sg; }
+static esp_ctrl_result_t c_set_siggen(const esp_siggen_set_t *r)
+{
+    rec(8, r->waveform, (int)r->freq_mhz, r->amp_mvpp, r->duty_pct);
+    last_ctrl[5] = r->output_on;
+    if (ctrl_result) return (esp_ctrl_result_t)ctrl_result;
+    if (cs.mode != 2) return ESP_CTRL_WRONG_MODE;
+    sg.owner = siggen_owner_after(sg.output_on, r->output_on, sg.owner, SIGGEN_OWNER_HOST);
+    sg.waveform = r->waveform;
+    sg.freq_mhz = siggen_link_hz(r->freq_mhz, 50000u) * 1000u;
+    sg.amp_mvpp = (uint16_t)(siggen_link_dv(r->amp_mvpp, 30u) * 100u);
+    sg.duty_pct = siggen_link_duty(r->duty_pct, 100u);
+    sg.output_on = r->output_on;
+    sg.actual_mhz = sg.output_on ? sg.freq_mhz + 40u : 0u;
+    return ESP_CTRL_OK;
+}
+/* The unit's keys: output on or off with the unit as owner. */
+void shim_siggen_keys(int on)
+{
+    sg.owner = siggen_owner_after(sg.output_on, on != 0, sg.owner, SIGGEN_OWNER_UNIT);
+    sg.output_on = on != 0;
+    sg.actual_mhz = sg.output_on ? sg.freq_mhz + 40u : 0u;
+}
+/* What usb_debug.c's lease poll does, with the firmware's own host clock. */
+int shim_siggen_lease_poll(uint32_t now_ms)
+{
+    if (!siggen_lease_expired(sg.output_on, sg.owner, esp_comm_host_active(now_ms)))
+        return 0;
+    sg.output_on = false; sg.owner = SIGGEN_OWNER_NONE; sg.actual_mhz = 0;
+    return 1;
+}
+int shim_siggen_on(void) { return sg.output_on; }
 static const esp_control_ops_t ctrl_ops = { c_get, c_mode, c_tb, c_vdiv, c_trig, c_run, c_desc, c_probe,
-                                            c_meter_fn };
+                                            c_meter_fn, c_get_siggen, c_set_siggen };
+/* section 6 as usb_debug.c fills it (signal_gen.h limits, siggen_wave.c
+ * names); n = 0 removes the section. */
+void shim_set_desc_siggen(int n, int output_path)
+{
+    static const char *names[ESP_SIGGEN_WAVEFORMS] = {
+        "Sine", "Square", "Sawtooth", "Half Wave", "Full Wave", "Step", "Rev Step",
+        "Exp Rise", "Exp Fall", "DC", "Multi-tone", "Sinc Pulse", "Lorentz" };
+    ds.siggen_n = (uint8_t)n;
+    ds.siggen_output_path = (uint8_t)output_path;
+    ds.siggen_freq_min_mhz = 1000u; ds.siggen_freq_max_mhz = 50000000u; ds.siggen_freq_step_mhz = 1000u;
+    ds.siggen_amp_max_mvpp = 3000u; ds.siggen_amp_step_mv = 100u;
+    ds.siggen_duty_min = 0u; ds.siggen_duty_max = 100u;
+    for (int i = 0; i < ESP_SIGGEN_WAVEFORMS; i++) {
+        ds.siggen_name[i] = names[i];
+        ds.siggen_has_duty[i] = (i == 1 || i == 2) ? 1u : 0u;
+    }
+}
 /* section 5 with the names, units and usable flags of guest-coldtrace c78f889+
  * (meter_ui.c meter_modes[], fpga_meter_plan.c); n = 0 removes the section. */
 void shim_set_desc_meter(int n)
@@ -154,6 +209,7 @@ void shim_init(void)
     memset(&cs, 0, sizeof cs); memset(last_ctrl, 0, sizeof last_ctrl);
     cs.ch[0].probe = cs.ch[1].probe = 1; desc_init();
     ctrl_result = 0; ctrl_calls = 0;
+    memset(&sg, 0, sizeof sg); sg.freq_mhz = 1000000u; sg.amp_mvpp = 3000u; sg.duty_pct = 50u;
     memset(&wv, 0, sizeof wv); wave_state = 1; wave_step = 0;
     meter_ok = 0; meter_wrong = 0; memset(&mt, 0, sizeof mt);
     tx_n = sh_n = 0; presses = 0; last_button = -1; inject_ok = 1;

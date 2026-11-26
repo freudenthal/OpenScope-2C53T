@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from typing import List, Optional
 
 from . import proto
@@ -13,6 +14,9 @@ from .device import Device, DeviceError, Nak, Timeout
 from .link import NoDevice, candidate_ports, looked_where
 
 EXIT_OK, EXIT_NO_DEVICE, EXIT_DEVICE_ERROR, EXIT_USAGE = 0, 1, 2, 64
+
+
+_sleep = time.sleep          # the generator hold loop's wait (tests replace it)
 
 
 def _now() -> float:          # the meter staleness clock (tests replace it)
@@ -322,6 +326,19 @@ def describe_lines(d: proto.Description) -> List[str]:
             lines.append(f"  {f.cli_name:<16}{f.unit:<7}{'yes' if f.usable else 'no':<8}{f.id}")
     else:
         lines.append("meter     functions not reported (firmware before stage-272)")
+    if d.siggen:
+        g = d.siggen
+        lines.append(f"siggen    {proto.format_hz(g.freq_min_mhz / 1000)} .. "
+                     f"{proto.format_hz(g.freq_max_mhz / 1000)} in "
+                     f"{proto.format_hz(g.freq_step_mhz / 1000)} steps; amplitude 0 .. "
+                     f"{g.amp_max_mvpp / 1000:g} Vpp in {g.amp_step_mv / 1000:g} V steps, from 0 V "
+                     f"(no offset); duty {g.duty_min} .. {g.duty_max} %"
+                     + ("" if g.output_path else "; THIS IMAGE HAS NO OUTPUT PATH (settings only)"))
+        lines.append(f"  {'waveform':<14}{'duty':<6}id   (`openscope siggen set --wave <name>`)")
+        for w in g.waveforms:
+            lines.append(f"  {w.cli_name:<14}{'yes' if w.has_duty else '-':<6}{w.id}")
+    else:
+        lines.append("siggen    not reported (firmware before stage-282)")
     lines.extend(identity_lines(d.identity))
     if d.skipped:
         lines.append("sections this tool does not read: " + ", ".join(str(s) for s in d.skipped))
@@ -404,6 +421,93 @@ def _set(dev: Device, a) -> int:
         return EXIT_DEVICE_ERROR
     for line in _state_lines(dev.scope_state()):          # what is in force now
         print(line)
+    return EXIT_OK
+
+
+def siggen_lines(s: proto.SiggenState, info: Optional[proto.SiggenInfo]) -> List[str]:
+    """`openscope siggen`: the generator in words."""
+    name = info.waveform_name(s.waveform) if info else f"waveform {s.waveform}"
+    has_duty = any(w.id == s.waveform and w.has_duty for w in info.waveforms) if info else True
+    lines = [f"generator {name}, {proto.format_hz(s.freq_hz)}, {s.amplitude_v:g} Vpp "
+             f"(0 V to {s.amplitude_v:g} V)" + (f", duty {s.duty_pct} %" if has_duty else "")]
+    if not s.output_on:
+        lines.append("output    OFF")
+    else:
+        who = {proto.SIGGEN_OWNER_HOST: "turned on by a host: off about 3 s after the link goes quiet",
+               proto.SIGGEN_OWNER_UNIT: "turned on at the unit: stays on with no host"}
+        lines.append(f"output    ON ({who.get(s.owner, 'owner ' + s.owner_name)})")
+        lines.append(f"          {proto.format_hz(s.actual_hz)} from the timer" if s.actual_mhz
+                     else "          no signal at the jack (frequency 0, or no output path)")
+    if info is not None and not info.output_path:
+        lines.append("note      this firmware image has no generator output path (settings only)")
+    return lines
+
+
+SIGGEN_USAGE = ("siggen | siggen set [--wave NAME] [--freq HZ] [--amp VPP] [--duty PCT] "
+                "[--on [--for S] | --off]   (units: 1k, 2.5, 100m)")
+
+
+def _siggen(dev: Device, a) -> int:
+    info = dev.description().siggen
+    if a.action is None:
+        if any(v is not None for v in (a.wave, a.freq, a.amp, a.duty, a.on, a.hold)):
+            print(f"usage: openscope {SIGGEN_USAGE}  (the options need `set`)", file=sys.stderr)
+            return EXIT_USAGE
+        if info is None:
+            print("error: this firmware has no generator over the link (needs stage-282 firmware, "
+                  "API level 3)", file=sys.stderr)
+            return EXIT_DEVICE_ERROR
+        for line in siggen_lines(dev.siggen(), info):
+            print(line)
+        return EXIT_OK
+    try:
+        # Every value is checked HERE, before anything is sent (exit 64).
+        if a.hold is not None and a.on is not True:
+            raise ValueError("--for needs --on")
+        if a.hold is not None and a.hold < 0:
+            raise ValueError("--for: seconds, 0 = until Ctrl+C")
+        if info is None:
+            print("error: this firmware has no generator over the link (needs stage-282 firmware, "
+                  "API level 3)", file=sys.stderr)
+            return EXIT_DEVICE_ERROR
+        wave = info.waveform(a.wave).id if a.wave is not None else None
+        freq = proto.parse_quantity(a.freq, "Hz") if a.freq is not None else None
+        amp = proto.parse_quantity(a.amp, "V") if a.amp is not None else None
+        duty = int(a.duty, 0) if a.duty is not None else None
+        if freq is not None and not 0 <= freq * 1000 < 2 ** 32:
+            raise ValueError(f"--freq {a.freq}: 0 .. 4.29 MHz on the wire")
+        if amp is not None and not 0 <= amp * 1000 < 2 ** 16:
+            raise ValueError(f"--amp {a.amp}: 0 .. 65.5 V on the wire")
+        if duty is not None and not 0 <= duty <= 255:
+            raise ValueError(f"--duty {a.duty}: 0 .. 255 on the wire")
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        st = dev.set_siggen(wave, freq, amp, duty, a.on)
+    except Nak as e:
+        print(f"refused: {nak_explained(e)}", file=sys.stderr)
+        return EXIT_DEVICE_ERROR
+    for line in siggen_lines(st, info):                 # the values in force
+        print(line)
+    if not st.host_owned:
+        return EXIT_OK
+    # Host lease: the output stays on only while this program talks to the unit.
+    hold = a.hold if a.hold is not None else 0.0
+    print(f"holding   polling the unit each 1 s {'for %g s' % hold if hold else 'until Ctrl+C'}; "
+          "the output goes off about 3 s after this stops")
+    t_end = _now() + hold
+    try:
+        while not hold or _now() < t_end:
+            _sleep(1.0 if not hold else max(0.0, min(1.0, t_end - _now())))
+            cur = dev.siggen()
+            if not cur.output_on:
+                print("output    went OFF at the unit (key, mode change or lease); stopped holding",
+                      file=sys.stderr)
+                return EXIT_DEVICE_ERROR
+    except KeyboardInterrupt:
+        pass
+    print("released  stopped polling; the unit turns the output off in about 3 s")
     return EXIT_OK
 
 
@@ -661,6 +765,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=0.05, help="poll period, s")
     p.add_argument("--out", metavar="FILE", help="save to .csv (always) or .npz (needs numpy)")
     sub.add_parser("state", help="scope settings: mode, timebase, volts/div, probe, trigger, run/stop")
+    p = sub.add_parser("siggen", help="signal generator: print it, or `siggen set ...` "
+                                      "(needs generator mode)", usage=f"openscope {SIGGEN_USAGE}")
+    p.add_argument("action", nargs="?", choices=["set"])
+    p.add_argument("--wave", help="waveform name or id (`openscope describe` lists them)")
+    p.add_argument("--freq", help="frequency in Hz: 1k, 2.5k, 440 (whole Hz on the unit)")
+    p.add_argument("--amp", help="amplitude in Vpp, from 0 V: 2, 500m (0.1 V steps on the unit)")
+    p.add_argument("--duty", help="duty in %% (Square and Sawtooth)")
+    onoff = p.add_mutually_exclusive_group()
+    onoff.add_argument("--on", dest="on", action="store_const", const=True,
+                       help="output on; the CLI then holds it (host lease)")
+    onoff.add_argument("--off", dest="on", action="store_const", const=False, help="output off")
+    p.add_argument("--for", dest="hold", type=float, metavar="S",
+                   help="with --on: hold the output for S seconds, then exit (0 = until Ctrl+C, "
+                        "the default)")
     sub.add_parser("describe", help="time/div of every timebase code, volts/div of every range, "
                                     "trigger scale, probe (practical units; codes last)")
     p = sub.add_parser("set", help="change a scope setting (prints the state in force after it) "
@@ -741,7 +859,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     handlers = {"info": _info, "press": _press, "meter": _meter, "shell": _shell,
                 "screenshot": _screenshot, "scope": _scope, "state": _state, "set": _set,
-                "describe": _describe}
+                "describe": _describe, "siggen": _siggen}
     dev = None
     try:
         if a.cmd == "backup":               # opens the port itself, and only when it reads the unit

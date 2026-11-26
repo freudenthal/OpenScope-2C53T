@@ -51,6 +51,8 @@
 #define ESP_CMD_RUN_STOP        0x29    /* u8 running 0|1 */
 #define ESP_CMD_GET_DESCRIPTION 0x2A    /* stage-086: -> DESCRIPTION (layout below) */
 #define ESP_CMD_SET_PROBE       0x2B    /* stage-086: u8 channel 1|2, u8 factor 1|10 */
+#define ESP_CMD_GET_SIGGEN      0x2C    /* stage-282: -> SIGGEN_STATE */
+#define ESP_CMD_SET_SIGGEN      0x2D    /* stage-282: 9 B (layout below) -> SIGGEN_STATE */
 
 /* Responses: GD32 → ESP32 */
 #define ESP_RSP_ACK             0x81    /* Command accepted */
@@ -63,6 +65,7 @@
 #define ESP_RSP_WAVEFORM_FRAME  0x91    /* §3.5 WAVEFORM_FRAME */
 #define ESP_RSP_SCOPE_STATE     0x92    /* §3.4 SCOPE_STATE (layout below) */
 #define ESP_RSP_DESCRIPTION     0x94    /* stage-086 DESCRIPTION (0x93 is §3.4's planned EVENT) */
+#define ESP_RSP_SIGGEN_STATE    0x95    /* stage-282 SIGGEN_STATE (layout below) */
 
 /* NAK error codes */
 #define ESP_ERR_UNKNOWN_CMD     0x01
@@ -334,6 +337,60 @@ typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot
 #define ESP_VDIV_RANGES         10      /* VDIV_COUNT (usb_debug.c asserts) */
 #define ESP_TRIG_LEVEL_MAX      100
 
+/* ─── Signal generator (stage-282, GET_SIGGEN 0x2C / SET_SIGGEN 0x2D) ───
+ *
+ * The stock V1.2.0 model (stage-280): 13 waveforms, whole Hz 1..50000,
+ * amplitude 0..3.0 V in 0.1 V steps, duty 0..100 % (Square and Sawtooth
+ * only). NO offset: a cycle runs from ~0 V (DAC code 20) up to the
+ * amplitude. Fields for a later model are appended (length rule).
+ *
+ * SET_SIGGEN payload, 9 bytes, little-endian:
+ *   [0]     u8   waveform   0..ESP_SIGGEN_WAVEFORMS-1, else BAD_ARG
+ *   [1..4]  u32  freq_mhz   rounded to whole Hz, clamped to 1 Hz..max
+ *   [5..6]  u16  amp_mvpp   rounded to 0.1 V, clamped to the max
+ *   [7]     u8   duty_pct   clamped to the max (stored for every waveform)
+ *   [8]     u8   output_on  0|1, else BAD_ARG
+ * esp_comm checks the length and the two BAD_ARG fields before the provider
+ * is called. The provider answers WRONG_MODE outside generator mode. A
+ * refusal changes nothing. OK -> SIGGEN_STATE with the values in force
+ * (not ACK). Output that SET_SIGGEN turns on is the host's: it goes off when
+ * the link goes quiet (siggen_link.h).
+ *
+ * SIGGEN_STATE payload v1, ESP_SIGGEN_STATE_LEN bytes:
+ *   [0]      u8   version     ESP_SIGGEN_STATE_VERSION
+ *   [1]      u8   length      bytes in this payload; fields may be appended
+ *   [2]      u8   waveform
+ *   [3..6]   u32  freq_mhz    the set frequency (whole Hz x 1000)
+ *   [7..8]   u16  amp_mvpp    the set amplitude (0.1 V x 100)
+ *   [9]      u8   duty_pct
+ *   [10]     u8   output_on   the output switch (LCD ON/OFF)
+ *   [11]     u8   owner       0 none (off), 1 the unit (keys, shell), 2 a host
+ *   [12..15] u32  actual_mhz  what the timer makes; 0 = no signal at the jack
+ *                             (output off, frequency 0, or no output path)
+ */
+#define ESP_CMD_SET_SIGGEN_LEN    9u
+#define ESP_SIGGEN_STATE_VERSION  1
+#define ESP_SIGGEN_STATE_LEN      16u
+#define ESP_SIGGEN_WAVEFORMS      13    /* SIGGEN_WAVEFORM_COUNT (usb_debug.c asserts) */
+
+typedef struct {
+    uint8_t  waveform;
+    uint32_t freq_mhz;
+    uint16_t amp_mvpp;
+    uint8_t  duty_pct;
+    bool     output_on;
+    uint8_t  owner;
+    uint32_t actual_mhz;
+} esp_siggen_state_t;
+
+typedef struct {
+    uint8_t  waveform;          /* checked: < ESP_SIGGEN_WAVEFORMS */
+    uint32_t freq_mhz;          /* as sent: the provider rounds and clamps */
+    uint16_t amp_mvpp;
+    uint8_t  duty_pct;
+    bool     output_on;
+} esp_siggen_set_t;
+
 typedef struct {
     bool        enabled;
     uint8_t     vdiv_idx;
@@ -382,14 +439,22 @@ typedef struct {
  *               shows them), u16 api_level (ESP_API_LEVEL), u8 target_len,
  *               char target[target_len], u8 rev_len, char rev[rev_len]
  *               (no NUL; each text cut to ESP_DESC_TEXT_MAX). Fields added
- *               later go at the end. Id 6 is kept for the generator
- *               (stage 282).
+ *               later go at the end.
  *   5 meter     (stage-272, sent after section 7; left out when the provider
  *               gives no functions) u8 n, then per function: u8 id (the
  *               SET_METER_MODE argument), u8 usable (1 = bench-checked on this
  *               image), u8 name_len, char name[name_len], u8 unit_len,
  *               char unit[unit_len] (no NUL; name cut to
  *               ESP_DESC_METER_NAME_MAX, unit to ESP_DESC_METER_UNIT_MAX).
+ *   6 siggen    (stage-282, sent after section 5; left out when the provider
+ *               gives no waveforms) u8 output_path (1 = this image drives
+ *               the jack; 0 = settings only, the output stays off),
+ *               u32 freq_min_mhz, u32 freq_max_mhz, u32 freq_step_mhz,
+ *               u16 amp_max_mvpp, u16 amp_step_mv, u8 duty_min, u8 duty_max,
+ *               u8 n, then per waveform: u8 id (the SET_SIGGEN argument),
+ *               u8 has_duty, u8 name_len, char name[name_len] (no NUL; cut
+ *               to ESP_DESC_SIGGEN_NAME_MAX). A later field goes after the
+ *               list.
  * The encoder zeroes a value whose tier is NONE and sends tier NONE for a
  * zero value, as everywhere else on this link. */
 #define ESP_DESCRIPTION_VERSION 1
@@ -411,19 +476,26 @@ typedef struct {
 #define ESP_DESC_METER_UNIT_MAX 7u
 #define ESP_DESC_METER_MAX      (1u + ESP_METER_FUNCTIONS * \
                                  (4u + ESP_DESC_METER_NAME_MAX + ESP_DESC_METER_UNIT_MAX)) /* 287 */
-/* The largest reply: version + 6 section headers + the sections = 610. The
- * identity and meter sections are shorter when the texts are: the reply
- * length is the bytes written. Sections 1-4 alone are 239 B (stage-086). */
-#define ESP_DESCRIPTION_LEN     (1u + 6u * 3u + ESP_DESC_TB_LEN + ESP_DESC_RANGES_LEN + \
+#define ESP_DESC_SEC_SIGGEN     6
+#define ESP_DESC_SIGGEN_NAME_MAX 15u
+#define ESP_DESC_SIGGEN_FIXED   20u     /* output_path .. duty_max, n */
+#define ESP_DESC_SIGGEN_MAX     (ESP_DESC_SIGGEN_FIXED + ESP_SIGGEN_WAVEFORMS * \
+                                 (3u + ESP_DESC_SIGGEN_NAME_MAX))                   /* 254 */
+/* The largest reply: version + 7 section headers + the sections = 867. The
+ * identity, meter and siggen sections are shorter when the texts are: the
+ * reply length is the bytes written. Sections 1-4 alone are 239 B (stage-086). */
+#define ESP_DESCRIPTION_LEN     (1u + 7u * 3u + ESP_DESC_TB_LEN + ESP_DESC_RANGES_LEN + \
                                  ESP_DESC_TRIGGER_LEN + ESP_DESC_PROBE_LEN + ESP_DESC_IDENTITY_MAX + \
-                                 ESP_DESC_METER_MAX)
+                                 ESP_DESC_METER_MAX + ESP_DESC_SIGGEN_MAX)
 
 /* Link API level (stage-190, remote_protocol.md §9.2). A host reads "no
  * section 7" as level 0. Raise it by 1 when the link gets a command, a section
  * or a field that the GUI uses. Never lower it.
  *   1  stage-190: sections 1-4 and 7, SET_PROBE
- *   2  stage-272: SET_METER_MODE, section 5 (the GUI meter panel, stage-275) */
-#define ESP_API_LEVEL           2
+ *   2  stage-272: SET_METER_MODE, section 5 (the GUI meter panel, stage-275)
+ *   3  stage-282: GET_SIGGEN, SET_SIGGEN, section 6 (the GUI generator panel,
+ *      stage-285) */
+#define ESP_API_LEVEL           3
 
 typedef struct {
     uint16_t samples_per_div;
@@ -448,6 +520,15 @@ typedef struct {
     uint8_t     meter_usable[ESP_METER_FUNCTIONS];
     const char *meter_name[ESP_METER_FUNCTIONS];
     const char *meter_unit[ESP_METER_FUNCTIONS];
+    /* stage-282: section 6. siggen_n 0 = no section; waveform i has id i.
+     * NULL names are sent empty. */
+    uint8_t     siggen_n;
+    uint8_t     siggen_output_path;
+    uint32_t    siggen_freq_min_mhz, siggen_freq_max_mhz, siggen_freq_step_mhz;
+    uint16_t    siggen_amp_max_mvpp, siggen_amp_step_mv;
+    uint8_t     siggen_duty_min, siggen_duty_max;
+    uint8_t     siggen_has_duty[ESP_SIGGEN_WAVEFORMS];
+    const char *siggen_name[ESP_SIGGEN_WAVEFORMS];
 } esp_description_t;
 
 typedef enum {
@@ -472,6 +553,11 @@ typedef struct {
     esp_ctrl_result_t (*set_probe)(uint8_t channel, uint8_t factor);
     /* stage-272. Appended: function < ESP_METER_FUNCTIONS already checked. */
     esp_ctrl_result_t (*set_meter_function)(uint8_t function);
+    /* stage-282. Appended. set_siggen gets a request whose waveform and
+     * output_on are already checked; on OK esp_comm calls get_siggen for the
+     * reply, so both must be bound for SET_SIGGEN. */
+    void              (*get_siggen)(esp_siggen_state_t *out);
+    esp_ctrl_result_t (*set_siggen)(const esp_siggen_set_t *req);
 } esp_control_ops_t;
 /* Inject a button press (id 1..15 = button_id_t). Return false if it could
  * not be queued, so the host gets NAK instead of a false ACK. */

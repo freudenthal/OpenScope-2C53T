@@ -41,6 +41,7 @@ POLICY_HDR = DRIVERS / "usb_link_policy.h"
 POLICY_TEST_C = TESTS / "test_usb_link_policy.c"
 ESP_TEST_C = TESTS / "test_esp_comm.c"
 ACQ_HDR = DRIVERS / "acq_ctrl.h"            # stage-230: park owner, mode gate, trigger write
+SIGGEN_HDR = DRIVERS / "siggen_link.h"      # stage-282: generator owner, lease, wire units
 
 CFLAGS = ["-std=gnu11", "-Wall", "-Wextra", "-O1"]   # no -Werror: a mutant may leave an unused variable
 BASE_CFLAGS = [*CFLAGS, "-Werror"]                    # the unmutated suites build warning-free
@@ -492,6 +493,108 @@ MUTATIONS: tuple[Mutation, ...] = (
         new="    (void)src_now; (void)src_new;\n    return code_new != code_now;",
         in_file="acq_ctrl.h",
     ),
+    # ── stage-282: the generator over the link (esp_comm.c, siggen_link.h) ──
+    Mutation(
+        name="SET_SIGGEN: waveform 13 and up reaches the provider",
+        old="if (q[0] >= ESP_SIGGEN_WAVEFORMS || q[8] > 1) {",
+        new="if (q[8] > 1) {",
+    ),
+    Mutation(
+        name="SET_SIGGEN: output_on 2 reaches the provider",
+        old="if (q[0] >= ESP_SIGGEN_WAVEFORMS || q[8] > 1) {",
+        new="if (q[0] >= ESP_SIGGEN_WAVEFORMS) {",
+    ),
+    Mutation(
+        name="SET_SIGGEN: a refusal of the provider answered with the state",
+        old="    if (r != ESP_CTRL_OK) {\n        ctrl_reply(r);\n        return;\n    }\n    send_siggen_state();",
+        new="    (void)r;\n    send_siggen_state();",
+    ),
+    Mutation(
+        name="SET_SIGGEN: no get_siggen bound, the reply reads a NULL provider",
+        old="control_ops && control_ops->set_siggen && control_ops->get_siggen))",
+        new="control_ops && control_ops->set_siggen))",
+    ),
+    Mutation(
+        name="SIGGEN_STATE: an off output reports its old owner",
+        old="    out[11] = g.output_on ? g.owner : 0u;",
+        new="    out[11] = g.owner;",
+    ),
+    Mutation(
+        name="section 6: has_duty not sent as 0/1",
+        old="            *p++ = d.siggen_has_duty[i] ? 1u : 0u;",
+        new="            *p++ = d.siggen_has_duty[i];",
+    ),
+    Mutation(
+        name="section 6: n not capped at the waveform count",
+        old="const uint8_t n = (d.siggen_n < ESP_SIGGEN_WAVEFORMS) ? d.siggen_n : ESP_SIGGEN_WAVEFORMS;",
+        new="const uint8_t n = d.siggen_n;",
+    ),
+    Mutation(
+        name="owner: a host edit takes over output turned on at the unit",
+        old="    if (!was_on)\n        return who;\n    return owner;",
+        new="    (void)was_on; (void)owner;\n    return who;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="owner: an off output keeps an owner",
+        old="    if (!now_on)\n        return SIGGEN_OWNER_NONE;\n",
+        new="",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="lease: unit output also turned off when the link is quiet",
+        old="return output_on && owner == SIGGEN_OWNER_HOST && !host_active;",
+        new="return output_on && owner != SIGGEN_OWNER_NONE && !host_active;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="lease: host output turned off while the link is active",
+        old="return output_on && owner == SIGGEN_OWNER_HOST && !host_active;",
+        new="(void)host_active;\n    return output_on && owner == SIGGEN_OWNER_HOST;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="lease: never fires",
+        old="return output_on && owner == SIGGEN_OWNER_HOST && !host_active;",
+        new="(void)output_on; (void)owner; (void)host_active;\n    return false;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="units: frequency truncated instead of rounded",
+        old="uint32_t hz = mhz / 1000u + ((mhz % 1000u) >= 500u ? 1u : 0u);",
+        new="uint32_t hz = mhz / 1000u;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="units: 0 Hz passes (stock: no output)",
+        old="    if (hz < SIGGEN_LINK_FREQ_MIN_HZ)\n        hz = SIGGEN_LINK_FREQ_MIN_HZ;\n",
+        new="",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="units: frequency above the max passes",
+        old="    if (hz > max_hz)\n        hz = max_hz;\n",
+        new="",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="units: amplitude above the max passes",
+        old="return (uint8_t)(dv > max_dv ? max_dv : dv);",
+        new="(void)max_dv;\n    return (uint8_t)dv;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="units: amplitude truncated instead of rounded",
+        old="uint32_t dv = mv / 100u + ((mv % 100u) >= 50u ? 1u : 0u);",
+        new="uint32_t dv = mv / 100u;",
+        in_file="siggen_link.h",
+    ),
+    Mutation(
+        name="units: duty above the max passes",
+        old="return pct > max_pct ? max_pct : pct;",
+        new="(void)max_pct;\n    return pct;",
+        in_file="siggen_link.h",
+    ),
 )
 
 # ── stage-155: usb_link_policy.c, the CDC link decisions usb_debug.c makes ──
@@ -615,7 +718,7 @@ class Suite:
     extras: tuple[Path, ...] = ()       # headers the test includes besides hdr
 
 
-REMOTE_PROTO = Suite(SRC, HDR, TEST_C, extras=(ACQ_HDR,))
+REMOTE_PROTO = Suite(SRC, HDR, TEST_C, extras=(ACQ_HDR, SIGGEN_HDR))
 LINK_POLICY = Suite(POLICY_SRC, POLICY_HDR, POLICY_TEST_C)
 ESP_COMM = Suite(SRC, HDR, ESP_TEST_C, ("-DESP_COMM_TRANSFER_STUBS=1",))
 
@@ -703,6 +806,27 @@ class TestRemoteProto(_SuiteChecks, unittest.TestCase):
         text = ACQ_HDR.read_text(encoding="utf-8")
         for banned in ("FreeRTOS.h", "task.h", "semphr.h", "at32f403a_407.h"):
             self.assertNotIn(banned, text, f"acq_ctrl.h includes {banned}")
+
+    def test_siggen_link_has_no_rtos_or_vendor_header(self):
+        # stage-282: the generator owner, lease and unit decisions compile on the host as is.
+        text = SIGGEN_HDR.read_text(encoding="utf-8")
+        for banned in ("FreeRTOS.h", "task.h", "semphr.h", "at32f403a_407.h", "signal_gen.h"):
+            self.assertNotIn(banned, text, f"siggen_link.h includes {banned}")
+
+    def test_firmware_calls_every_siggen_decision(self):
+        # The decisions tested here are the ones that run on the unit.
+        usb = (DRIVERS / "usb_debug.c").read_text(encoding="utf-8")
+        for fn in ("siggen_link_hz", "siggen_link_dv", "siggen_link_duty", "siggen_lease_expired",
+                   "remote_siggen_lease_poll"):
+            self.assertIn(fn + "(", usb, f"usb_debug.c does not call {fn}")
+        body = usb.split("static esp_ctrl_result_t remote_set_siggen(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("current_mode != MODE_SIGNAL_GEN", body, "remote_set_siggen has no mode gate")
+        self.assertIn("ESP_CTRL_WRONG_MODE", body, "remote_set_siggen does not return WRONG_MODE")
+        self.assertIn("SIGGEN_OWNER_HOST", body, "remote_set_siggen does not set the host owner")
+        loop = usb.split("static void vUsbDebugTask(", 1)[1]
+        self.assertIn("remote_siggen_lease_poll();", loop, "the USB task loop does not poll the lease")
+        sg = (DRIVERS.parent / "dsp" / "signal_gen.c").read_text(encoding="utf-8")
+        self.assertIn("siggen_owner_after(", sg, "signal_gen.c does not use the owner rule")
 
     def test_firmware_calls_every_acq_decision(self):
         # The decisions tested here are the ones that run on the unit.

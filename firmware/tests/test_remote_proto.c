@@ -18,6 +18,7 @@
 #include <string.h>
 #include "esp_comm.h"
 #include "acq_ctrl.h"
+#include "siggen_link.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(cond, msg) do { checks++; if (!(cond)) { failures++; \
@@ -150,11 +151,46 @@ static esp_ctrl_result_t ctl_set_meter_function(uint8_t f)
     meter_fn_calls++; meter_fn_seen = f;
     return meter_fn_result;
 }
+/* stage-282: a generator provider that behaves like usb_debug.c's (the
+ * siggen_link.h conversions, the model's limits, the owner rule), unless
+ * siggen_result says to refuse. */
+static esp_siggen_state_t fake_siggen;
+static int siggen_set_calls;
+static esp_ctrl_result_t siggen_result;
+static void ctl_get_siggen(esp_siggen_state_t *o) { *o = fake_siggen; }
+static esp_ctrl_result_t ctl_set_siggen(const esp_siggen_set_t *r)
+{
+    siggen_set_calls++;
+    if (siggen_result != ESP_CTRL_OK)
+        return siggen_result;
+    fake_siggen.owner = siggen_owner_after(fake_siggen.output_on, r->output_on,
+                                           fake_siggen.owner, SIGGEN_OWNER_HOST);
+    fake_siggen.waveform = r->waveform;
+    fake_siggen.freq_mhz = siggen_link_hz(r->freq_mhz, 50000u) * 1000u;
+    fake_siggen.amp_mvpp = (uint16_t)(siggen_link_dv(r->amp_mvpp, 30u) * 100u);
+    fake_siggen.duty_pct = siggen_link_duty(r->duty_pct, 100u);
+    fake_siggen.output_on = r->output_on;
+    fake_siggen.actual_mhz = r->output_on ? fake_siggen.freq_mhz + 7u : 0u;
+    return ESP_CTRL_OK;
+}
+static void siggen_defaults(void)
+{
+    memset(&fake_siggen, 0, sizeof(fake_siggen));
+    fake_siggen.freq_mhz = 1000000u; fake_siggen.amp_mvpp = 3000u; fake_siggen.duty_pct = 50u;
+    siggen_set_calls = 0; siggen_result = ESP_CTRL_OK;
+}
+
 static const esp_control_ops_t ctl_ops = {
     .get_state = ctl_get_state,
     .get_description = ctl_get_description,
     .set_probe = ctl_set_probe,
     .set_meter_function = ctl_set_meter_function,
+    .get_siggen = ctl_get_siggen,
+    .set_siggen = ctl_set_siggen,
+};
+/* SET_SIGGEN needs get_siggen too (the reply): a table without it refuses. */
+static const esp_control_ops_t ctl_ops_no_get_siggen = {
+    .set_siggen = ctl_set_siggen,
 };
 
 static void desc_defaults(void)
@@ -188,6 +224,7 @@ static void desc_defaults(void)
     fake_state.ch[0].probe = 10;
     fake_state.ch[1].probe = 1;
     probe_calls = 0; probe_ch_seen = probe_factor_seen = 0;
+    siggen_defaults();
 }
 
 static void reset(void)
@@ -779,7 +816,7 @@ static void test_description_layout(void)
     CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n) == ESP_RSP_DESCRIPTION, "DESCRIPTION reply");
     /* 239 B of sections 1-4, + 3 + 12 + 2 + (1 + 15) + (1 + 13) of section 7 */
     CHECK(n == 239 + 3 + 12 + 2 + 16 + 14, "286 bytes");
-    CHECK(ESP_DESCRIPTION_LEN == 610, "the largest reply is 610 bytes (stage-272)");
+    CHECK(ESP_DESCRIPTION_LEN == 867, "the largest reply is 867 bytes (stage-282)");
     CHECK(pl[0] == ESP_DESCRIPTION_VERSION, "version byte");
 
     /* walk the sections the way a host does */
@@ -820,14 +857,14 @@ static void test_description_layout(void)
             seen |= 16;
             CHECK(len == 12 + 2 + 16 + 14, "identity len = bytes written");
             CHECK(d[0] == 0xA0 && d[11] == 0xAB, "uid bytes in order");
-            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 2, "api level 2 (stage-272)");
+            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 3, "api level 3 (stage-282)");
             CHECK(d[14] == 15 && memcmp(d + 15, "guest-coldtrace", 15) == 0, "target");
             CHECK(d[30] == 13 && memcmp(d + 31, "0a1af35-dirty", 13) == 0, "git rev");
         }
         p = d + len;
     }
     CHECK(p == end, "sections end exactly at the payload end");
-    CHECK(seen == 31, "all five sections (no section 5: the provider gave no functions)");
+    CHECK(seen == 31, "all five sections (no section 5 or 6: the provider gave none)");
 }
 
 /* stage-272: section 5 after section 7; names and units cut; usable is 0/1. */
@@ -884,6 +921,223 @@ static void test_description_meter_section(void)
     CHECK(e[0] == 1 && e[2] == 0 && e[3] == 0, "NULL name and unit sent empty");
     CHECK(ESP_DESC_METER_MAX == 287, "section 5 at most 287 bytes");
     desc_defaults();
+}
+
+/* stage-282: section 6 after section 5; limits; names cut; has_duty 0/1. */
+static void test_description_siggen_section(void)
+{
+    static const char *names[ESP_SIGGEN_WAVEFORMS] = {
+        "Sine", "Square", "Sawtooth", "Half Wave", "Full Wave", "Step", "Rev Step",
+        "Exp Rise", "Exp Fall", "DC", "Multi-tone", "Sinc Pulse", "Lorentz" };
+    uint8_t pl[1024]; uint16_t n = 0, n0 = 0;
+    unsigned want = ESP_DESC_SIGGEN_FIXED;
+    reset();
+    esp_comm_set_control_provider(&ctl_ops);
+    fake_desc.meter_n = 1; fake_desc.meter_name[0] = "DC Voltage"; fake_desc.meter_unit[0] = "V";
+    CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n0) == ESP_RSP_DESCRIPTION, "reply without section 6");
+    fake_desc.siggen_n = ESP_SIGGEN_WAVEFORMS;
+    fake_desc.siggen_output_path = 5;                   /* any non-zero: sent as 1 */
+    fake_desc.siggen_freq_min_mhz = 1000; fake_desc.siggen_freq_max_mhz = 50000000;
+    fake_desc.siggen_freq_step_mhz = 1000;
+    fake_desc.siggen_amp_max_mvpp = 3000; fake_desc.siggen_amp_step_mv = 100;
+    fake_desc.siggen_duty_min = 0; fake_desc.siggen_duty_max = 100;
+    for (unsigned i = 0; i < ESP_SIGGEN_WAVEFORMS; i++) {
+        fake_desc.siggen_name[i] = names[i];
+        fake_desc.siggen_has_duty[i] = (i == 1) ? 1 : (i == 2) ? 9 : 0;
+        want += 3u + (unsigned)strlen(names[i]);
+    }
+    CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n) == ESP_RSP_DESCRIPTION, "reply with section 6");
+    const uint8_t *d = pl + n0;                         /* sections 1-5, 7 unchanged before it */
+    CHECK(d[0] == ESP_DESC_SEC_SIGGEN, "section 6 comes after section 5");
+    CHECK(rd_u16(d + 1) == want, "section 6 len = bytes written");
+    CHECK(n == n0 + 3u + want, "reply ends after section 6");
+    d += 3;
+    CHECK(d[0] == 1, "output_path sent as 1");
+    CHECK(rd_u32(d + 1) == 1000 && rd_u32(d + 5) == 50000000 && rd_u32(d + 9) == 1000, "frequency limits, step");
+    CHECK(rd_u16(d + 13) == 3000 && rd_u16(d + 15) == 100, "amplitude max, step");
+    CHECK(d[17] == 0 && d[18] == 100, "duty limits");
+    CHECK(d[19] == ESP_SIGGEN_WAVEFORMS, "n = 13");
+    const uint8_t *e = d + 20;
+    for (unsigned i = 0; i < ESP_SIGGEN_WAVEFORMS; i++) {
+        size_t ln = strlen(names[i]);
+        CHECK(e[0] == i, "id = index");
+        CHECK(e[1] == ((i == 1 || i == 2) ? 1 : 0), "has_duty sent as 0/1");
+        CHECK(e[2] == ln && memcmp(e + 3, names[i], ln) == 0, "name");
+        e += 3 + ln;
+    }
+    CHECK(e == pl + n, "13 entries fill the section");
+
+    /* cut to 15 bytes; NULL is empty; n above 13 is sent as 13; output_path 0 */
+    fake_desc.siggen_n = 99;
+    fake_desc.siggen_output_path = 0;
+    fake_desc.siggen_name[0] = "A very long waveform name";
+    fake_desc.siggen_name[1] = 0;
+    CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n) == ESP_RSP_DESCRIPTION, "reply 3");
+    d = pl + n0 + 3;
+    CHECK(d[0] == 0, "output_path 0: settings only");
+    CHECK(d[19] == ESP_SIGGEN_WAVEFORMS, "n capped at 13");
+    e = d + 20;
+    CHECK(e[2] == ESP_DESC_SIGGEN_NAME_MAX && memcmp(e + 3, "A very long wav", 15) == 0, "name cut to 15");
+    e += 3 + 15;
+    CHECK(e[0] == 1 && e[2] == 0, "NULL name sent empty");
+    CHECK(ESP_DESC_SIGGEN_MAX == 254, "section 6 at most 254 bytes");
+    desc_defaults();
+}
+
+/* stage-282: GET_SIGGEN layout; an off output never reports an owner. */
+static void test_get_siggen(void)
+{
+    uint8_t pl[64]; uint16_t n = 0;
+    reset();
+    CHECK(request(ESP_CMD_GET_SIGGEN, 0, 0, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_UNSUPPORTED,
+          "no provider: UNSUPPORTED");
+    esp_comm_set_control_provider(&ctl_ops);
+    fake_siggen.waveform = 11; fake_siggen.freq_mhz = 0x01020304u; fake_siggen.amp_mvpp = 0x0A0B;
+    fake_siggen.duty_pct = 37; fake_siggen.output_on = true; fake_siggen.owner = SIGGEN_OWNER_HOST;
+    fake_siggen.actual_mhz = 0x11223344u;
+    CHECK(request(ESP_CMD_GET_SIGGEN, 0, 0, pl, &n) == ESP_RSP_SIGGEN_STATE, "SIGGEN_STATE reply");
+    CHECK(n == ESP_SIGGEN_STATE_LEN && n == 16, "16 bytes");
+    CHECK(pl[0] == ESP_SIGGEN_STATE_VERSION && pl[1] == n, "version, length = payload");
+    CHECK(pl[2] == 11, "waveform");
+    CHECK(rd_u32(pl + 3) == 0x01020304u, "freq_mhz little-endian");
+    CHECK(rd_u16(pl + 7) == 0x0A0B, "amp_mvpp");
+    CHECK(pl[9] == 37 && pl[10] == 1 && pl[11] == SIGGEN_OWNER_HOST, "duty, on, owner");
+    CHECK(rd_u32(pl + 12) == 0x11223344u, "actual_mhz");
+    fake_siggen.output_on = false;                     /* a provider that forgot to clear it */
+    CHECK(request(ESP_CMD_GET_SIGGEN, 0, 0, pl, &n) == ESP_RSP_SIGGEN_STATE, "reply 2");
+    CHECK(pl[10] == 0 && pl[11] == SIGGEN_OWNER_NONE, "off: owner none");
+    {
+        static const uint8_t one[1] = { 0 };
+        CHECK(request(ESP_CMD_GET_SIGGEN, one, 1, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_LENGTH,
+              "1 byte: BAD_LENGTH");
+    }
+}
+
+static void siggen_req(uint8_t *q, uint8_t wave, uint32_t mhz, uint16_t mv, uint8_t duty, uint8_t on)
+{
+    q[0] = wave;
+    q[1] = (uint8_t)mhz; q[2] = (uint8_t)(mhz >> 8); q[3] = (uint8_t)(mhz >> 16); q[4] = (uint8_t)(mhz >> 24);
+    q[5] = (uint8_t)mv; q[6] = (uint8_t)(mv >> 8);
+    q[7] = duty; q[8] = on;
+}
+
+/* stage-282: SET_SIGGEN checks, clamped values shown back, refusals change nothing. */
+static void test_set_siggen(void)
+{
+    uint8_t pl[64], q[16]; uint16_t n = 0;
+    esp_siggen_state_t before;
+    reset();
+    siggen_req(q, 1, 1000000u, 3000, 50, 1);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_UNSUPPORTED,
+          "no provider: UNSUPPORTED");
+    esp_comm_set_control_provider(&ctl_ops_no_get_siggen);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_UNSUPPORTED,
+          "set without get: UNSUPPORTED");
+    CHECK(siggen_set_calls == 0, "provider not called without a reply source");
+
+    esp_comm_set_control_provider(&ctl_ops);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_SIGGEN_STATE, "square 1 kHz on: SIGGEN_STATE");
+    CHECK(n == ESP_SIGGEN_STATE_LEN && pl[2] == 1 && rd_u32(pl + 3) == 1000000u, "values in force");
+    CHECK(rd_u16(pl + 7) == 3000 && pl[9] == 50 && pl[10] == 1, "amp, duty, on");
+    CHECK(pl[11] == SIGGEN_OWNER_HOST && rd_u32(pl + 12) == 1000007u, "host owner, actual");
+
+    /* out of range: clamped by the provider, shown back */
+    siggen_req(q, 0, 50000500u, 3049, 250, 1);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_SIGGEN_STATE, "out of range: accepted");
+    CHECK(rd_u32(pl + 3) == 50000000u, "50000.5 Hz -> 50 kHz (max)");
+    CHECK(rd_u16(pl + 7) == 3000, "3.049 V -> 3.0 V (max)");
+    CHECK(pl[9] == 100, "duty 250 -> 100");
+    siggen_req(q, 0, 0u, 49, 0, 1);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_SIGGEN_STATE, "low values");
+    CHECK(rd_u32(pl + 3) == 1000u && rd_u16(pl + 7) == 0, "0 Hz -> 1 Hz (min), 49 mV -> 0 V");
+    siggen_req(q, 12, 1499u, 150, 3, 1);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_SIGGEN_STATE, "rounding");
+    CHECK(pl[2] == 12 && rd_u32(pl + 3) == 1000u && rd_u16(pl + 7) == 200, "1.499 Hz -> 1 Hz, 150 mV -> 0.2 V");
+
+    /* refusals: nothing reaches the provider, nothing changes */
+    before = fake_siggen;
+    {
+        const int calls = siggen_set_calls;
+        siggen_req(q, ESP_SIGGEN_WAVEFORMS, 1000000u, 3000, 50, 1);
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_ARG,
+              "waveform 13: BAD_ARG");
+        siggen_req(q, 255, 1000000u, 3000, 50, 1);
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_ARG,
+              "waveform 255: BAD_ARG");
+        siggen_req(q, 0, 1000000u, 3000, 50, 2);
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_ARG,
+              "output_on 2: BAD_ARG");
+        siggen_req(q, 0, 1000000u, 3000, 50, 1);
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 8, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_LENGTH,
+              "8 bytes: BAD_LENGTH");
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 10, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_LENGTH,
+              "10 bytes: BAD_LENGTH");
+        CHECK(request(ESP_CMD_SET_SIGGEN, 0, 0, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_BAD_LENGTH,
+              "0 bytes: BAD_LENGTH");
+        CHECK(siggen_set_calls == calls, "a refused request never reaches the provider");
+
+        siggen_result = ESP_CTRL_WRONG_MODE;
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_UNSUPPORTED_IN_MODE,
+              "outside generator mode: UNSUPPORTED_IN_MODE");
+        siggen_result = ESP_CTRL_NOT_READY;
+        CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_NAK && pl[0] == ESP_ERR_NOT_READY,
+              "NOT_READY mapped");
+        siggen_result = ESP_CTRL_OK;
+        CHECK(memcmp(&before, &fake_siggen, sizeof(before)) == 0, "refusals changed nothing");
+    }
+    /* off: owner none */
+    siggen_req(q, 0, 1000000u, 3000, 50, 0);
+    CHECK(request(ESP_CMD_SET_SIGGEN, q, 9, pl, &n) == ESP_RSP_SIGGEN_STATE, "off");
+    CHECK(pl[10] == 0 && pl[11] == SIGGEN_OWNER_NONE && rd_u32(pl + 12) == 0, "off: no owner, no signal");
+}
+
+/* stage-282: siggen_link.h, the owner rule, the lease and the wire units. */
+static void test_siggen_link_decisions(void)
+{
+    /* owner: only off -> on sets it */
+    CHECK(siggen_owner_after(false, true, SIGGEN_OWNER_NONE, SIGGEN_OWNER_HOST) == SIGGEN_OWNER_HOST,
+          "host turns it on: host");
+    CHECK(siggen_owner_after(false, true, SIGGEN_OWNER_NONE, SIGGEN_OWNER_UNIT) == SIGGEN_OWNER_UNIT,
+          "keys turn it on: unit");
+    CHECK(siggen_owner_after(true, true, SIGGEN_OWNER_UNIT, SIGGEN_OWNER_HOST) == SIGGEN_OWNER_UNIT,
+          "host edits a unit output: still the unit's (no lease)");
+    CHECK(siggen_owner_after(true, true, SIGGEN_OWNER_HOST, SIGGEN_OWNER_UNIT) == SIGGEN_OWNER_HOST,
+          "a key edit keeps the host's lease");
+    CHECK(siggen_owner_after(true, false, SIGGEN_OWNER_HOST, SIGGEN_OWNER_UNIT) == SIGGEN_OWNER_NONE,
+          "off: none");
+    CHECK(siggen_owner_after(false, false, SIGGEN_OWNER_HOST, SIGGEN_OWNER_HOST) == SIGGEN_OWNER_NONE,
+          "stays off: none");
+
+    /* lease: host output and a quiet link only */
+    CHECK(siggen_lease_expired(true, SIGGEN_OWNER_HOST, false), "host output, link quiet: off");
+    CHECK(!siggen_lease_expired(true, SIGGEN_OWNER_HOST, true), "host output, link active: stays");
+    CHECK(!siggen_lease_expired(true, SIGGEN_OWNER_UNIT, false), "unit output: no lease");
+    CHECK(!siggen_lease_expired(false, SIGGEN_OWNER_HOST, false), "already off: nothing to do");
+    CHECK(!siggen_lease_expired(true, SIGGEN_OWNER_NONE, false), "no owner: no lease");
+
+    /* the lease follows the host badge clock (3 s after the last valid frame) */
+    {
+        uint8_t f[16];
+        reset();
+        route(f, frame(f, ESP_CMD_PING, 0, 0), 10000);
+        CHECK(!siggen_lease_expired(true, SIGGEN_OWNER_HOST, esp_comm_host_active(10000 + 2999)),
+              "2.999 s after a frame: on");
+        CHECK(siggen_lease_expired(true, SIGGEN_OWNER_HOST, esp_comm_host_active(10000 + 3000)),
+              "3.000 s after a frame: off");
+    }
+
+    /* wire units */
+    CHECK(siggen_link_hz(1000000u, 50000u) == 1000u, "1 kHz");
+    CHECK(siggen_link_hz(1499u, 50000u) == 1u && siggen_link_hz(1500u, 50000u) == 2u, "round half up");
+    CHECK(siggen_link_hz(0u, 50000u) == 1u && siggen_link_hz(499u, 50000u) == 1u, "min 1 Hz");
+    CHECK(siggen_link_hz(50000499u, 50000u) == 50000u && siggen_link_hz(0xFFFFFFFFu, 50000u) == 50000u,
+          "max, and no overflow at u32 max");
+    CHECK(siggen_link_dv(2000u, 30u) == 20u && siggen_link_dv(2049u, 30u) == 20u &&
+          siggen_link_dv(2050u, 30u) == 21u, "mV to 0.1 V, round half up");
+    CHECK(siggen_link_dv(3300u, 30u) == 30u && siggen_link_dv(0xFFFFu, 30u) == 30u, "max 3.0 V");
+    CHECK(siggen_link_dv(49u, 30u) == 0u, "49 mV: 0");
+    CHECK(siggen_link_duty(100u, 100u) == 100u && siggen_link_duty(101u, 100u) == 100u &&
+          siggen_link_duty(0u, 100u) == 0u, "duty clamp");
 }
 
 /* stage-272: SET_METER_MODE argument checks; the provider's answers. */
@@ -1412,6 +1666,10 @@ int main(void)
     test_set_probe();
     test_description_meter_section();
     test_set_meter_mode();
+    test_description_siggen_section();
+    test_get_siggen();
+    test_set_siggen();
+    test_siggen_link_decisions();
     test_scope_state_probe_append();
     test_host_active_clock();
     test_acq_owner_two_requesters();

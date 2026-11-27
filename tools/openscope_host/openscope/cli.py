@@ -236,15 +236,20 @@ def _scope(dev: Device, a) -> int:
     status = EXIT_OK
     while len(captures) < a.frames:
         try:
-            waves = dev.waveform(mask)
+            # stage-315: ask only for a record newer than the last one (old firmware:
+            # the library falls back to the plain request; the id check below stays)
+            waves = dev.waveform(mask) if last_id is None else dev.waveform(mask, newer_than=last_id)
         except Nak as e:
-            if proto.ERRORS.get(e.code) == "NOT_READY" and _now() - last_new <= stale_limit:
+            name = proto.ERRORS.get(e.code)
+            if name == "NOT_READY" and _now() - last_new <= stale_limit:
                 _t.sleep(max(a.interval, 0.05))       # no tear-free copy this time
                 continue
-            print(nak_explained(e), file=sys.stderr)
-            status = EXIT_DEVICE_ERROR
-            break
-        if waves[0].frame_id != last_id:
+            if name != "NO_NEW_DATA":
+                print(nak_explained(e), file=sys.stderr)
+                status = EXIT_DEVICE_ERROR
+                break
+            waves = None                              # no new record yet: same as a re-read
+        if waves is not None and waves[0].frame_id != last_id:
             last_id = waves[0].frame_id
             last_new = _now()
             captures.append((_t.time(), waves))

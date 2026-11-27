@@ -31,56 +31,81 @@ from openscope import cli, proto  # noqa: E402
 from openscope.device import Device, DeviceError, Nak, Timeout  # noqa: E402
 
 _LIB = None
+_OLD_LIB = None
+# Stage-315: firmware before it took GET_WAVEFORM with exactly one byte. This edit of
+# today's esp_comm.c gives that rule back (the 5-byte form -> BAD_LENGTH), so the
+# library's fallback is tested against the real parser, not a Python stand-in.
+OLD_WAVE_RULE = ("bool newer_form = (pkt->payload_len == 5u);", "bool newer_form = false;")
 
 
 def lib():
     global _LIB
     if _LIB is None:
-        cc = shutil.which("cc") or shutil.which("gcc")
-        if cc is None:
-            raise unittest.SkipTest("no C compiler for the firmware shim")
-        out = os.path.join(tempfile.mkdtemp(), "libfwshim.so")
-        subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
-                        "-I", DRIVERS, os.path.join(HERE, "fw_shim.c"),
-                        os.path.join(DRIVERS, "esp_comm.c"), "-o", out], check=True)
-        L = ctypes.CDLL(out)
-        L.shim_feed.argtypes = [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint32]
-        L.shim_poll.argtypes = [ctypes.c_uint32]
-        L.shim_take_tx.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
-        L.shim_take_tx.restype = ctypes.c_uint32
-        L.shim_take_shell.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
-        L.shim_take_shell.restype = ctypes.c_uint32
-        L.shim_set_meter.argtypes = [ctypes.c_uint32, ctypes.c_float] + [ctypes.c_int] * 4 + [ctypes.c_char_p] * 2
-        L.shim_set_meter_wrong_mode.argtypes = [ctypes.c_int]
-        L.shim_set_status.argtypes = [ctypes.c_int] * 4 + [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
-        L.shim_set_wave_state.argtypes = [ctypes.c_int]
-        L.shim_set_waveform.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                        ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        L.shim_set_wave_channel.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
-                                            ctypes.c_int, ctypes.c_uint32]
-        L.shim_set_ctrl_result.argtypes = [ctypes.c_int]
-        L.shim_set_ctrl_bound.argtypes = [ctypes.c_int]
-        L.shim_last_ctrl.argtypes = [ctypes.c_int]
-        L.shim_set_scope_state.argtypes = [ctypes.c_int] * 5 + [ctypes.c_uint32] + [ctypes.c_int] * 5
-        L.shim_set_scope_channel.argtypes = [ctypes.c_int] * 4 + [ctypes.c_uint32]
-        L.shim_set_desc_rate.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
-        L.shim_set_desc_range.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
-        L.shim_set_scope_probe.argtypes = [ctypes.c_int, ctypes.c_int]
-        L.shim_set_desc_identity.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
-        L.shim_set_desc_meter.argtypes = [ctypes.c_int]
-        L.shim_set_desc_siggen.argtypes = [ctypes.c_int, ctypes.c_int]
-        L.shim_siggen_keys.argtypes = [ctypes.c_int]
-        L.shim_siggen_lease_poll.argtypes = [ctypes.c_uint32]
-        _LIB = L
+        _LIB = _build(os.path.join(DRIVERS, "esp_comm.c"))
     return _LIB
+
+
+def old_lib():
+    """The shim with the one-byte GET_WAVEFORM rule of firmware before stage-315."""
+    global _OLD_LIB
+    if _OLD_LIB is None:
+        with open(os.path.join(DRIVERS, "esp_comm.c"), encoding="utf-8") as f:
+            src = f.read()
+        if src.count(OLD_WAVE_RULE[0]) != 1:
+            raise AssertionError("esp_comm.c changed: update OLD_WAVE_RULE")
+        path = os.path.join(tempfile.mkdtemp(), "esp_comm_one_byte.c")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src.replace(*OLD_WAVE_RULE))
+        _OLD_LIB = _build(path)
+    return _OLD_LIB
+
+
+def _build(esp_comm_c):
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        raise unittest.SkipTest("no C compiler for the firmware shim")
+    out = os.path.join(tempfile.mkdtemp(), "libfwshim.so")
+    subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                    "-I", DRIVERS, os.path.join(HERE, "fw_shim.c"),
+                    esp_comm_c, "-o", out], check=True)
+    L = ctypes.CDLL(out)
+    L.shim_feed.argtypes = [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint32]
+    L.shim_poll.argtypes = [ctypes.c_uint32]
+    L.shim_take_tx.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+    L.shim_take_tx.restype = ctypes.c_uint32
+    L.shim_take_shell.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+    L.shim_take_shell.restype = ctypes.c_uint32
+    L.shim_set_meter.argtypes = [ctypes.c_uint32, ctypes.c_float] + [ctypes.c_int] * 4 + [ctypes.c_char_p] * 2
+    L.shim_set_meter_wrong_mode.argtypes = [ctypes.c_int]
+    L.shim_set_status.argtypes = [ctypes.c_int] * 4 + [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
+    L.shim_set_wave_state.argtypes = [ctypes.c_int]
+    L.shim_set_waveform.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    L.shim_set_wave_channel.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_uint32]
+    L.shim_set_ctrl_result.argtypes = [ctypes.c_int]
+    L.shim_set_ctrl_bound.argtypes = [ctypes.c_int]
+    L.shim_last_ctrl.argtypes = [ctypes.c_int]
+    L.shim_set_scope_state.argtypes = [ctypes.c_int] * 5 + [ctypes.c_uint32] + [ctypes.c_int] * 5
+    L.shim_set_scope_channel.argtypes = [ctypes.c_int] * 4 + [ctypes.c_uint32]
+    L.shim_set_desc_rate.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
+    L.shim_set_desc_range.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
+    L.shim_set_scope_probe.argtypes = [ctypes.c_int, ctypes.c_int]
+    L.shim_set_desc_identity.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+    L.shim_set_desc_meter.argtypes = [ctypes.c_int]
+    L.shim_set_desc_siggen.argtypes = [ctypes.c_int, ctypes.c_int]
+    L.shim_siggen_keys.argtypes = [ctypes.c_int]
+    L.shim_siggen_lease_poll.argtypes = [ctypes.c_uint32]
+    return L
 
 
 class FakeLink:
     """pyserial stand-in wired to the firmware shim (64-byte 'USB packets')."""
 
-    def __init__(self):
-        self.L = lib()
+    def __init__(self, L=None):
+        self.L = L if L is not None else lib()
         self.L.shim_init()
+        self.writes = []                # every frame the host wrote (stage-315)
         self.port = "/dev/fake-openscope"
         self.now = 0
         self.rx = bytearray()          # device -> host bytes not yet read
@@ -124,6 +149,7 @@ class FakeLink:
         if self.fail_next_write:
             self.fail_next_write = False
             raise OSError(6, "Device not configured")        # what macOS says after a replug
+        self.writes.append(bytes(data))
         for i in range(0, len(data), 64):
             self.now += 1
             self.L.shim_feed(data[i:i + 64], len(data[i:i + 64]), self.now)
@@ -161,8 +187,10 @@ class FakeLink:
         self.closed = True
 
 
-def device(timeout=0.3):
-    return Device(FakeLink(), timeout=timeout)
+def device(timeout=0.3, L=None, sleep=None):
+    if sleep is None:
+        return Device(FakeLink(L), timeout=timeout)
+    return Device(FakeLink(L), timeout=timeout, sleep=sleep)
 
 
 class TestAcceptance(unittest.TestCase):
@@ -390,6 +418,96 @@ class TestWaveform(unittest.TestCase):
             dev.waveform(1)
         self.assertEqual(proto.ERRORS[cm.exception.code], "NOT_READY")
 
+    def test_newer_than_equal_id_is_no_new_data(self):
+        """Stage-315: the 5-byte form; the record in force has the id the host holds."""
+        dev = device()
+        arm_waveform(dev, frame_id=1000, step=0)         # held record (STOP / SINGLE)
+        a = dev.waveform(3)
+        n = len(dev.link.writes)
+        with self.assertRaises(Nak) as cm:
+            dev.waveform(3, newer_than=a[0].frame_id)
+        self.assertEqual(cm.exception.code, proto.ERR_NO_NEW_DATA)
+        self.assertEqual(proto.ERRORS[cm.exception.code], "NO_NEW_DATA")
+        req = dev.link.writes[n]
+        self.assertEqual(req, proto.encode(proto.CMD_GET_WAVEFORM, bytes([3]) + (1000).to_bytes(4, "little")),
+                         "u8 mask, u32 newer_than little-endian")
+        self.assertEqual(dev.link.rx, b"", "nothing follows the NAK")
+        self.assertFalse(dev._wave_one_byte)
+
+    def test_newer_than_other_id_gives_the_frames(self):
+        dev = device()
+        arm_waveform(dev, frame_id=1000, step=2)         # live: +2 per copy
+        a = dev.waveform(3)
+        b = dev.waveform(3, newer_than=a[0].frame_id)
+        self.assertEqual([w.frame_id for w in b], [1002, 1002])
+        self.assertEqual([w.channel for w in b], [0, 1])
+        self.assertEqual(b[0].samples, a[0].samples)
+        self.assertEqual(len(dev.link.writes[-1]), 10, "asked with the 5-byte form")
+        c = dev.waveform(1, newer_than=0)                # 0 never matches
+        self.assertEqual(c[0].frame_id, 1004)
+
+    def test_newer_than_does_not_hide_a_refusal(self):
+        dev = device()                                   # no capture yet
+        with self.assertRaises(Nak) as cm:
+            dev.waveform(1, newer_than=1000)
+        self.assertEqual(proto.ERRORS[cm.exception.code], "NO_CAPTURE_DATA")
+        arm_waveform(dev, frame_id=1000, step=0)
+        dev.link.L.shim_set_wave_state(2)
+        with self.assertRaises(Nak) as cm:
+            dev.waveform(1, newer_than=1000)
+        self.assertEqual(proto.ERRORS[cm.exception.code], "UNSUPPORTED_IN_MODE")
+        for bad in (-1, 1 << 32, "7"):
+            with self.assertRaises(ValueError):
+                dev.waveform(1, newer_than=bad)
+
+    def test_old_firmware_falls_back_once_per_connection(self):
+        """Stage-315: firmware before it answers the 5-byte form with BAD_LENGTH."""
+        dev = device(L=old_lib())
+        arm_waveform(dev, frame_id=1000, step=0)
+        with self.assertRaises(Nak) as cm:               # the old rule really is in this shim
+            dev.request_many(proto.CMD_GET_WAVEFORM, bytes([1]) + (5).to_bytes(4, "little"),
+                             (proto.RSP_WAVEFORM_FRAME,))
+        self.assertEqual(proto.ERRORS[cm.exception.code], "BAD_LENGTH")
+        n = len(dev.link.writes)
+        w = dev.waveform(3, newer_than=1000)             # refused, then asked again with 1 byte
+        self.assertEqual([x.frame_id for x in w], [1000, 1000], "the held record: the caller compares ids")
+        self.assertEqual([len(x) for x in dev.link.writes[n:]], [10, 6])
+        self.assertTrue(dev._wave_one_byte)
+        n = len(dev.link.writes)
+        dev.waveform(3, newer_than=1000)
+        dev.waveform(1, newer_than=7)
+        self.assertEqual([len(x) for x in dev.link.writes[n:]], [6, 6], "one-byte form only from now on")
+        dev._reopen()                                    # the port came back: maybe other firmware
+        self.assertFalse(dev._wave_one_byte)
+        n = len(dev.link.writes)
+        dev.waveform(1, newer_than=1000)
+        self.assertEqual([len(x) for x in dev.link.writes[n:] if x[1] == proto.CMD_GET_WAVEFORM], [10, 6],
+                         "after a reconnect the 5-byte form is tried again, once")
+
+    def test_no_resync_wait_after_a_nak(self):
+        """Stage-315: a NAK is a complete reply; only a timeout waits RX_GAP_S and drains."""
+        from openscope import device as devmod
+        slept = []
+        dev = device(sleep=slept.append)                 # no capture: every waveform is a NAK
+        drains = []
+        real_drain = dev.link.drain
+        dev.link.drain = lambda *a, **k: (drains.append(1), real_drain())[1]
+        for _ in range(5):
+            with self.assertRaises(Nak):
+                dev.waveform(1)
+        self.assertEqual(slept, [], "no sleep after a NAK")
+        self.assertEqual(drains, [], "no drain after a NAK")
+        arm_waveform(dev, frame_id=1000, step=0)
+        with self.assertRaises(Nak):
+            dev.waveform(1, newer_than=1000)
+        self.assertEqual(slept, [], "no sleep after NO_NEW_DATA")
+        self.assertEqual(dev.waveform(1)[0].frame_id, 1000, "the next request is answered at once")
+        dev.timeout = 0.05                               # a request nobody answers
+        with self.assertRaises(Timeout):
+            dev.request_many(proto.CMD_PING, b"", (0x7F,))     # PING's reply is not 0x7F
+        self.assertEqual(slept, [devmod.RX_GAP_S], "after a timeout: one RX_GAP_S wait")
+        self.assertEqual(len(drains), 1, "and one drain")
+
     def test_bad_mask_refused_on_both_sides(self):
         dev = device()
         arm_waveform(dev)
@@ -467,6 +585,31 @@ class TestWaveform(unittest.TestCase):
             self.assertEqual(cli.main(["scope", "--frames", "3", "--out", out]), 2)
         self.assertIn("stopped or held", err.getvalue())
         self.assertTrue(os.path.exists(out), "the one real capture is still saved (marked partial)")
+
+    def test_cli_scope_asks_for_newer_records_only(self):
+        """Stage-315: after the first frame the CLI sends newer_than = the last id; on
+        firmware before stage-315 it still works (the library falls back)."""
+        for L, first_form in ((None, 10), (old_lib(), 10)):
+            dev = device(L=L)
+            arm_waveform(dev, step=0)                    # held: every later request is old data
+            clock = {"t": 0.0}
+
+            def fake_now():
+                clock["t"] += 1.0
+                return clock["t"]
+            err = io.StringIO()
+            with mock.patch.object(cli.Device, "open", return_value=dev), mock.patch("time.sleep"), \
+                    mock.patch.object(cli, "_now", fake_now), redirect_stdout(io.StringIO()), \
+                    redirect_stderr(err):
+                self.assertEqual(cli.main(["scope", "--frames", "3"]), 2)
+            self.assertIn("stopped or held", err.getvalue())
+            sizes = [len(x) for x in dev.link.writes if x[1] == proto.CMD_GET_WAVEFORM]
+            self.assertEqual(sizes[0], 6, "the first request has no id to give")
+            self.assertEqual(sizes[1], first_form, "then newer_than")
+            if L is None:
+                self.assertTrue(all(n == 10 for n in sizes[1:]), sizes)
+            else:
+                self.assertTrue(all(n == 6 for n in sizes[2:]), "old firmware: one-byte form after one refusal")
 
     def test_cli_scope_npz(self):
         try:
@@ -1056,15 +1199,15 @@ class TestDescription(unittest.TestCase):
         self.assertEqual((d.trigger.code(0), d.trigger.code(-100), d.trigger.record_offset), (128, 4, -28))
         self.assertEqual(d.skipped, ())
         # stage-190: section 7 through the firmware encoder
-        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 3, "guest-coldtrace", "0a1af35-dirty"))
-        self.assertEqual(d.api_level, 3)
+        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 4, "guest-coldtrace", "0a1af35-dirty"))
+        self.assertEqual(d.api_level, 4)
         self.assertEqual(d.identity.usb_serial, "0B41262E6E00")
 
     def test_identity_texts_cut_and_null_through_the_firmware_encoder(self):
         dev = desc_device()
         dev.link.L.shim_set_desc_identity(UNIT1_UID, b"g" * 40, None)
         i = dev.description(refresh=True).identity
-        self.assertEqual((i.target, i.git_rev, i.api_level), ("g" * 31, "", 3))
+        self.assertEqual((i.target, i.git_rev, i.api_level), ("g" * 31, "", 4))
 
     def test_stage086_host_skips_section_7(self):
         old = old_proto("0a1af35")
@@ -1080,7 +1223,7 @@ class TestDescription(unittest.TestCase):
             self.assertEqual(rc, 0, argv)
             self.assertIn("unit ID   0374920E 6E008000 07CC9420 (USB serial 0B41262E6E00)", out)
             self.assertIn("build     guest-coldtrace at git 0a1af35-dirty", out)
-            self.assertIn("API level 3", out)
+            self.assertIn("API level 4", out)
 
     def test_cli_info_on_firmware_without_description(self):
         dev = desc_device()
@@ -1188,7 +1331,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual([f.unit for f in d.meter_functions],
                          ["V", "V", "mA", "A", "mA", "A", "kOhm", "Ohm", "V", "nF", "C"])
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 3)
+        self.assertEqual(d.api_level, 4)
 
     def test_older_hosts_skip_section_5(self):
         raw = meter_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
@@ -1197,7 +1340,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))
         d270 = old_proto("c78f889").parse_description(raw)       # stage-270 library (has section 7)
         self.assertEqual(d270.skipped, (5,))
-        self.assertEqual(d270.identity.api_level, 3)
+        self.assertEqual(d270.identity.api_level, 4)
 
     def test_set_by_name_or_id_reaches_the_provider(self):
         dev = meter_device()
@@ -1304,14 +1447,14 @@ class TestSiggen(unittest.TestCase):
         self.assertEqual((g.freq_min_mhz, g.freq_max_mhz, g.freq_step_mhz), (1000, 50_000_000, 1000))
         self.assertEqual((g.amp_max_mvpp, g.amp_step_mv, g.duty_min, g.duty_max), (3000, 100, 0, 100))
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 3)
+        self.assertEqual(d.api_level, 4)
 
     def test_older_hosts_skip_section_6(self):
         raw = siggen_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
         d272 = old_proto("7c6df335").parse_description(raw)      # stage-272 library (has section 5)
         self.assertEqual(d272.skipped, (6,))
         self.assertEqual(len(d272.meter_functions), 11)
-        self.assertEqual(d272.identity.api_level, 3)
+        self.assertEqual(d272.identity.api_level, 4)
         d086 = old_proto("0a1af35").parse_description(raw)       # stage-086 library
         self.assertEqual(d086.skipped, (7, 5, 6))
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))

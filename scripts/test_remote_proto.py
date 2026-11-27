@@ -219,8 +219,38 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         name="waveform: payload length unchecked",
-        old="    if (pkt->payload_len != 1) {\n        esp_comm_send_nak(ESP_ERR_BAD_LENGTH);\n        return;\n    }\n    mask = pkt->payload[0];",
+        old="    if (pkt->payload_len != 1u && !newer_form) {\n        esp_comm_send_nak(ESP_ERR_BAD_LENGTH);\n        return;\n    }\n    mask = pkt->payload[0];",
         new="    mask = pkt->payload[0];",
+    ),
+    Mutation(
+        name="waveform: any length from 5 up taken as the newer_than form (stage-315)",
+        old="bool newer_form = (pkt->payload_len == 5u);",
+        new="bool newer_form = (pkt->payload_len >= 5u);",
+    ),
+    Mutation(
+        name="waveform: newer_than read big-endian (stage-315)",
+        old="    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);",
+        new="    return (uint32_t)p[3] | ((uint32_t)p[2] << 8) | ((uint32_t)p[1] << 16) | ((uint32_t)p[0] << 24);",
+    ),
+    Mutation(
+        name="waveform: held record copied before NO_NEW_DATA (id peek unused, stage-315)",
+        old="        if (wave_id_provider && newer_than != 0u && wave_id_provider() == newer_than) {",
+        new="        if (0) {",
+    ),
+    Mutation(
+        name="waveform: newer_than 0 matches 'no record' as NO_NEW_DATA (stage-315)",
+        old="        if (wave_id_provider && newer_than != 0u && wave_id_provider() == newer_than) {",
+        new="        if (wave_id_provider && wave_id_provider() == newer_than) {",
+    ),
+    Mutation(
+        name="waveform: held record sent again when no id provider is bound (stage-315)",
+        old="    if (newer_form && w.frame_id == newer_than) {",
+        new="    if (0) {",
+    ),
+    Mutation(
+        name="waveform: NO_NEW_DATA sent as NO_CAPTURE_DATA (stage-315)",
+        old="            esp_comm_send_nak(ESP_ERR_NO_NEW_DATA);\n            return;\n        }\n    }",
+        new="            esp_comm_send_nak(ESP_ERR_NO_CAPTURE_DATA);\n            return;\n        }\n    }",
     ),
     Mutation(
         name="waveform: sample count bound removed",

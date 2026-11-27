@@ -81,6 +81,8 @@
 #define ESP_ERR_NO_CAPTURE_DATA 0x0B    /* remote_protocol.md §3.4 — never substitute the demo trace */
 #define ESP_ERR_UNSUPPORTED_IN_MODE 0x0C
 #define ESP_ERR_BAD_ARG         0x0D    /* argument out of range */
+#define ESP_ERR_NO_NEW_DATA     0x0E    /* stage-315: GET_WAVEFORM newer_than = the record in
+                                         * force; not an error, ask again later */
 
 /* ─── Remote protocol (issue #10, docs/design/remote_protocol.md) ───
  *
@@ -177,7 +179,16 @@ typedef enum {
 } esp_meter_result_t;
 typedef esp_meter_result_t (*esp_meter_fn)(esp_meter_snapshot_t *out);
 
-/* WAVEFORM_FRAME payload v1 (remote_protocol.md §3.5, header extended). One
+/* GET_WAVEFORM request (remote_protocol.md §3.4), little-endian:
+ *   1 B  u8 mask                    any record in force
+ *   5 B  u8 mask, u32 newer_than    stage-315: when the record in force has
+ *                                   frame_id == newer_than, NAK NO_NEW_DATA with
+ *                                   no copy and no frame; else as the 1-byte form.
+ *                                   newer_than 0 never matches (no record has id 0).
+ * Any other length: NAK BAD_LENGTH (an image before stage-315 also refuses the
+ * 5-byte form so, and a host falls back to the 1-byte form).
+ *
+ * WAVEFORM_FRAME payload v1 (remote_protocol.md §3.5, header extended). One
  * frame per requested channel, CH1 first; all frames of one request are ONE
  * capture (same frame_id). Header, little-endian:
  *   [0..3]   u32  frame_id        acquisition generation of the copied record
@@ -278,6 +289,11 @@ typedef enum {
     ESP_WAVE_BUSY,              /* no tear-free copy within the retry budget */
 } esp_wave_result_t;
 typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot_t *out);
+/* Stage-315: the frame_id of the record the waveform provider would copy now,
+ * read without a copy; 0 when there is none (no record, mid-commit, not scope
+ * mode): the request then goes to the provider, which gives the right reply.
+ * Optional: without it a 5-byte request is answered after the copy. */
+typedef uint32_t (*esp_wave_id_fn)(void);
 /* ─── Control surface (M6, remote_protocol.md §3.4 codes 0x23-0x29) ───
  *
  * Set payloads, little-endian. esp_comm validates the length and EVERY field
@@ -494,8 +510,10 @@ typedef struct {
  *   1  stage-190: sections 1-4 and 7, SET_PROBE
  *   2  stage-272: SET_METER_MODE, section 5 (the GUI meter panel, stage-275)
  *   3  stage-282: GET_SIGGEN, SET_SIGGEN, section 6 (the GUI generator panel,
- *      stage-285) */
-#define ESP_API_LEVEL           3
+ *      stage-285)
+ *   4  stage-315: GET_WAVEFORM newer_than, NAK NO_NEW_DATA (the GUI scope
+ *      poll; a host also finds it by the BAD_LENGTH fallback) */
+#define ESP_API_LEVEL           4
 
 typedef struct {
     uint16_t samples_per_div;
@@ -675,6 +693,7 @@ void esp_comm_set_status_provider(esp_status_fn fn);
 void esp_comm_set_button_injector(esp_button_fn fn);
 void esp_comm_set_meter_provider(esp_meter_fn fn);
 void esp_comm_set_waveform_provider(esp_wave_fn fn);
+void esp_comm_set_waveform_id_provider(esp_wave_id_fn fn);
 /* The ops table is used by reference: it must outlive the binding (static). */
 void esp_comm_set_control_provider(const esp_control_ops_t *ops);
 

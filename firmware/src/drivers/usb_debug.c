@@ -9674,6 +9674,18 @@ static esp_wave_result_t remote_waveform(uint8_t mask, esp_wave_snapshot_t *w)
     return ESP_WAVE_OK;
 }
 
+/* Stage-315: the id remote_waveform() would copy now, with the same mode and
+ * data checks and no copy; 0 sends the request on to remote_waveform(). */
+static uint32_t remote_waveform_id(void)
+{
+    uint32_t g;
+
+    if (current_mode != MODE_OSCILLOSCOPE || !fpga_data_ready())
+        return 0u;
+    g = fpga_acq_frame_generation();
+    return (g & 1u) ? 0u : g;               /* odd: mid-commit, no record to name */
+}
+
 /* ─── Control surface (M6, stage-080): GET_SCOPE_STATE and the scope sets ───
  * Each set goes through the same single entry point the buttons and the
  * shell use, and changes scope_state only AFTER the hardware took it — the
@@ -10110,6 +10122,7 @@ static void vUsbDebugTask(void *pvParameters)
     esp_comm_set_button_injector(button_scan_inject);
     esp_comm_set_meter_provider(remote_meter);
     esp_comm_set_waveform_provider(remote_waveform);
+    esp_comm_set_waveform_id_provider(remote_waveform_id);
     esp_comm_set_control_provider(&remote_control);
 
     for (;;) {

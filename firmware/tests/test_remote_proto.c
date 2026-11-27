@@ -96,6 +96,15 @@ static esp_wave_result_t wave_provider(uint8_t mask, esp_wave_snapshot_t *out)
     return ESP_WAVE_OK;
 }
 
+/* Stage-315 id provider: the id the provider would copy now (0 = none). */
+static uint32_t wave_id_now;
+static int wave_id_calls;
+static uint32_t wave_id(void)
+{
+    wave_id_calls++;
+    return wave_id_now;
+}
+
 static void wave_defaults(void)
 {
     for (int i = 0; i < (int)sizeof(wave_ch1); i++) {
@@ -239,7 +248,9 @@ static void reset(void)
     esp_comm_set_button_injector(0);
     esp_comm_set_meter_provider(0);
     esp_comm_set_waveform_provider(0);
+    esp_comm_set_waveform_id_provider(0);
     wave_defaults();
+    wave_id_now = 0; wave_id_calls = 0;
     meter_ready = false;
     meter_wrong_mode = false;
     tx_len = 0; block_calls = 0; tx_bytes_len = 0;
@@ -707,6 +718,92 @@ static void test_waveform_args(void)
     CHECK(only_nak(ESP_ERR_BAD_LENGTH), "two payload bytes: BAD_LENGTH");
 }
 
+/* Stage-315: GET_WAVEFORM u8 mask, u32 newer_than. */
+static void get_waveform_newer(uint8_t mask, uint32_t newer_than)
+{
+    uint8_t buf[24], p[5] = { mask, (uint8_t)newer_than, (uint8_t)(newer_than >> 8),
+                              (uint8_t)(newer_than >> 16), (uint8_t)(newer_than >> 24) };
+    route(buf, frame(buf, ESP_CMD_GET_WAVEFORM, p, 5), 0);
+}
+
+static void test_waveform_newer_than(void)
+{
+    size_t off = 0; uint16_t pl = 0;
+    uint8_t buf[24], six[6] = { 1, 4, 3, 2, 1, 0 };
+
+    /* With the id provider: equal id -> NO_NEW_DATA, provider (the copy) not called. */
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0x01020304;
+    get_waveform_newer(ESP_WAVE_MASK_ALL, 0x01020304);
+    CHECK(only_nak(ESP_ERR_NO_NEW_DATA), "newer_than = the record in force: one NAK NO_NEW_DATA, no frame");
+    CHECK(wave_calls == 0 && wave_id_calls == 1, "NO_NEW_DATA from the id alone: no copy");
+
+    /* Other id -> the frames, exactly as the one-byte form. */
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0x01020304;
+    get_waveform_newer(ESP_WAVE_MASK_ALL, 0x01020302);
+    CHECK(take(&off, wp, &pl) == ESP_RSP_WAVEFORM_FRAME && wp[4] == 0 && u32le(wp) == 0x01020304,
+          "older newer_than: CH1 frame of the record in force");
+    CHECK(take(&off, wp, &pl) == ESP_RSP_WAVEFORM_FRAME && wp[4] == 1 && off == tx_len,
+          "older newer_than: then CH2, nothing else");
+    CHECK(wave_calls == 1 && wave_mask_seen == ESP_WAVE_MASK_ALL, "one copy, the requested mask");
+
+    /* The 5-byte frame bytes equal the 1-byte frame bytes. */
+    {
+        static uint8_t one[4096]; size_t n1;
+        reset(); esp_comm_set_waveform_provider(wave_provider);
+        get_waveform(ESP_WAVE_MASK_CH1);
+        n1 = tx_len; memcpy(one, tx, n1 < sizeof one ? n1 : sizeof one);
+        reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+        wave_id_now = 0x01020304;
+        get_waveform_newer(ESP_WAVE_MASK_CH1, 7);
+        CHECK(n1 <= sizeof one && tx_len == n1 && memcmp(tx, one, n1) == 0,
+              "a 5-byte request that is answered sends the same bytes as the 1-byte form");
+    }
+
+    /* No id provider bound: the rule still holds after the copy. */
+    reset(); esp_comm_set_waveform_provider(wave_provider);
+    get_waveform_newer(ESP_WAVE_MASK_CH1, 0x01020304);
+    CHECK(only_nak(ESP_ERR_NO_NEW_DATA) && wave_calls == 1, "no id provider: NO_NEW_DATA after the copy");
+    reset(); esp_comm_set_waveform_provider(wave_provider);
+    get_waveform_newer(ESP_WAVE_MASK_CH1, 0x01020306);
+    CHECK(tx_len > 0 && tx[1] == ESP_RSP_WAVEFORM_FRAME, "no id provider, other id: the frame");
+
+    /* The id provider has no record (0): the provider names the refusal. */
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0; wave_result = ESP_WAVE_NO_DATA;
+    get_waveform_newer(ESP_WAVE_MASK_CH1, 0x01020304);
+    CHECK(only_nak(ESP_ERR_NO_CAPTURE_DATA) && wave_calls == 1, "no record: NO_CAPTURE_DATA, not NO_NEW_DATA");
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0; wave_result = ESP_WAVE_WRONG_MODE;
+    get_waveform_newer(ESP_WAVE_MASK_CH1, 0x01020304);
+    CHECK(only_nak(ESP_ERR_UNSUPPORTED_IN_MODE), "not scope mode: UNSUPPORTED_IN_MODE");
+
+    /* newer_than 0 never matches (no record has id 0). */
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0; fake_wave.frame_id = 0;
+    get_waveform_newer(ESP_WAVE_MASK_CH1, 0);
+    CHECK(only_nak(ESP_ERR_NO_CAPTURE_DATA), "newer_than 0 and no record: NO_CAPTURE_DATA");
+
+    /* The checks before the id: the mask, then a bound provider. */
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0x01020304;
+    get_waveform_newer(0x04, 0x01020304);
+    CHECK(only_nak(ESP_ERR_BAD_ARG) && wave_id_calls == 0, "bad mask in the 5-byte form: BAD_ARG before the id");
+    reset(); esp_comm_set_waveform_id_provider(wave_id);
+    wave_id_now = 0x01020304;
+    get_waveform_newer(ESP_WAVE_MASK_CH1, 0x01020304);
+    CHECK(only_nak(ESP_ERR_UNSUPPORTED) && wave_id_calls == 0, "no waveform provider: UNSUPPORTED");
+
+    /* Other lengths stay refused. */
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    route(buf, frame(buf, ESP_CMD_GET_WAVEFORM, six, 6), 0);
+    CHECK(only_nak(ESP_ERR_BAD_LENGTH) && wave_calls == 0 && wave_id_calls == 0, "six payload bytes: BAD_LENGTH");
+    reset(); esp_comm_set_waveform_provider(wave_provider); esp_comm_set_waveform_id_provider(wave_id);
+    route(buf, frame(buf, ESP_CMD_GET_WAVEFORM, six, 4), 0);
+    CHECK(only_nak(ESP_ERR_BAD_LENGTH), "four payload bytes: BAD_LENGTH");
+}
+
 static void test_waveform_all_or_nothing(void)
 {
     reset(); esp_comm_set_waveform_provider(wave_provider); fake_wave.ch[1].samples = 0;
@@ -858,7 +955,7 @@ static void test_description_layout(void)
             seen |= 16;
             CHECK(len == 12 + 2 + 16 + 14, "identity len = bytes written");
             CHECK(d[0] == 0xA0 && d[11] == 0xAB, "uid bytes in order");
-            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 3, "api level 3 (stage-282)");
+            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 4, "api level 4 (stage-315)");
             CHECK(d[14] == 15 && memcmp(d + 15, "guest-coldtrace", 15) == 0, "target");
             CHECK(d[30] == 13 && memcmp(d + 31, "0a1af35-dirty", 13) == 0, "git rev");
         }
@@ -1718,6 +1815,7 @@ int main(void)
     test_waveform_refusals();
     test_waveform_lying_provider_is_refused();
     test_waveform_args();
+    test_waveform_newer_than();
     test_waveform_all_or_nothing();
     test_waveform_flags_are_derived();
     test_waveform_byte_writer_agrees();

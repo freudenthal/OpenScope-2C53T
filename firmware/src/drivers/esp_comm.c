@@ -70,6 +70,7 @@ static esp_status_fn status_provider = 0;
 static esp_button_fn button_injector = 0;
 static esp_meter_fn meter_provider = 0;
 static esp_wave_fn wave_provider = 0;
+static esp_wave_id_fn wave_id_provider = 0;   /* stage-315, optional */
 static const esp_control_ops_t *control_ops = 0;
 
 /* Reported only when no status provider is bound (host tests, bare ESP32
@@ -136,6 +137,11 @@ void esp_comm_set_meter_provider(esp_meter_fn fn)
 void esp_comm_set_waveform_provider(esp_wave_fn fn)
 {
     wave_provider = fn;
+}
+
+void esp_comm_set_waveform_id_provider(esp_wave_id_fn fn)
+{
+    wave_id_provider = fn;
 }
 
 void esp_comm_set_control_provider(const esp_control_ops_t *ops)
@@ -442,6 +448,11 @@ static void put_u32(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
+static uint32_t get_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static void handle_ping(const esp_packet_t *pkt)
 {
     esp_status_snapshot_t st;
@@ -598,13 +609,16 @@ static void send_wave_channel(const esp_wave_snapshot_t *w, uint8_t c)
     send_frame2(ESP_RSP_WAVEFORM_FRAME, hdr, ESP_WAVE_HDR_LEN, ch->samples, ch->count);
 }
 
-/* WAVEFORM_FRAME v1 — layout in esp_comm.h (ESP_WAVE_HDR_LEN). */
+/* Request forms in esp_comm.h; WAVEFORM_FRAME v1 layout there too
+ * (ESP_WAVE_HDR_LEN). */
 static void handle_get_waveform(const esp_packet_t *pkt)
 {
     esp_wave_snapshot_t w;
     uint8_t mask, c;
+    bool newer_form = (pkt->payload_len == 5u);     /* stage-315: u8 mask, u32 newer_than */
+    uint32_t newer_than = 0;
 
-    if (pkt->payload_len != 1) {
+    if (pkt->payload_len != 1u && !newer_form) {
         esp_comm_send_nak(ESP_ERR_BAD_LENGTH);
         return;
     }
@@ -616,6 +630,15 @@ static void handle_get_waveform(const esp_packet_t *pkt)
     if (!wave_provider) {
         esp_comm_send_nak(ESP_ERR_UNSUPPORTED);
         return;
+    }
+    if (newer_form) {
+        newer_than = get_u32(&pkt->payload[1]);
+        /* The host holds the record in force: no copy, no frame. An id of 0
+         * (none) goes on to the provider, which names the refusal. */
+        if (wave_id_provider && newer_than != 0u && wave_id_provider() == newer_than) {
+            esp_comm_send_nak(ESP_ERR_NO_NEW_DATA);
+            return;
+        }
     }
     memset(&w, 0, sizeof(w));
     switch (wave_provider(mask, &w)) {
@@ -636,6 +659,13 @@ static void handle_get_waveform(const esp_packet_t *pkt)
      * says OK and hands over a synthetic record is caught here. */
     if (w.synthetic || w.frame_id == 0) {
         esp_comm_send_nak(ESP_ERR_NO_CAPTURE_DATA);       /* refused whole: not a real record */
+        return;
+    }
+    /* The same rule after the copy: no id provider bound, or the record the
+     * peek saw was replaced by the one the host holds (cannot happen while
+     * ids only grow; kept so the reply never depends on the peek). */
+    if (newer_form && w.frame_id == newer_than) {
+        esp_comm_send_nak(ESP_ERR_NO_NEW_DATA);
         return;
     }
     /* All or nothing: check every requested channel before the first byte

@@ -37,6 +37,8 @@ static esp_wave_result_t wave(uint8_t mask, esp_wave_snapshot_t *o)
     wv.frame_id += (uint32_t)wave_step;
     return ESP_WAVE_OK;
 }
+/* Stage-315: the id the provider would copy now, no copy (like remote_waveform_id). */
+static uint32_t wave_id(void) { return wave_state == 0 ? wv.frame_id : 0u; }
 void shim_set_wave_state(int state) { wave_state = state; }
 void shim_set_waveform(uint32_t frame_id, int step, int tb_idx, int tb_tier, uint32_t rate_hz,
                        int time_ordered, int tb_disagrees, int head_skip)
@@ -205,6 +207,7 @@ void shim_init(void)
     esp_comm_set_button_injector(inject);
     esp_comm_set_meter_provider(meter);
     esp_comm_set_waveform_provider(wave);
+    esp_comm_set_waveform_id_provider(wave_id);
     esp_comm_set_control_provider(&ctrl_ops);
     memset(&cs, 0, sizeof cs); memset(last_ctrl, 0, sizeof last_ctrl);
     cs.ch[0].probe = cs.ch[1].probe = 1; desc_init();

@@ -109,6 +109,7 @@ class Device:
         self._sleep = sleep
         self.decoder = proto.Decoder()
         self._description: Optional[proto.Description] = None
+        self._wave_one_byte = False     # stage-315: firmware refused the newer_than form
 
     # ── lifecycle ─────────────────────────────────────────────────
     @classmethod
@@ -140,7 +141,7 @@ class Device:
         recurse without bound. A failure here is final for this call."""
         try:
             frame = self._request_once(proto.CMD_STATUS, b"", (proto.RSP_STATUS,))
-        except (Timeout, Nak):
+        except Timeout:
             self._resync()
             raise
         except (OSError, _WriteFailed) as e:
@@ -151,10 +152,13 @@ class Device:
         self.link.close()
 
     def _resync(self) -> None:
-        """After an error: let the device's inter-byte gap timeout expire
+        """After a timeout: let the device's inter-byte gap timeout expire
         (ESP_RX_GAP_MS = 50 ms) so it has abandoned any half frame, then drop
         anything still in flight. Otherwise the next request's bytes could
-        land inside a stale frame, or a late reply be taken for its answer."""
+        land inside a stale frame, or a late reply be taken for its answer.
+        Not after a NAK (stage-315): a NAK is a complete reply to a whole
+        request (the firmware validates all of it first), nothing follows it,
+        and the next request drops what the OS holds (stage-180)."""
         self._sleep(RX_GAP_S)
         self._settle()
 
@@ -185,7 +189,7 @@ class Device:
             self._ensure_verified()
         try:
             return self._request_frames(cmd, payload, expect, count)
-        except (Timeout, Nak):
+        except Timeout:
             self._resync()
             raise
         except _WriteFailed as e:
@@ -210,7 +214,7 @@ class Device:
     def _retry(self, cmd, payload, expect, first, count=1) -> List[proto.Frame]:
         try:
             return self._request_frames(cmd, payload, expect, count)
-        except (Timeout, Nak):
+        except Timeout:
             self._resync()          # same rule as the first attempt: nothing stale survives
             raise
         except (OSError, _WriteFailed):
@@ -225,6 +229,7 @@ class Device:
         checked = getattr(self, "proto_version", None) is not None
         self._verified = not checked
         self._description = None    # the port that comes back may be other firmware
+        self._wave_one_byte = False
         self.link.reopen()
         self._settle()
         if checked:
@@ -299,18 +304,40 @@ class Device:
         """One coherent multimeter reading (raises Nak NOT_READY before the first)."""
         return proto.parse_meter(self.request(proto.CMD_GET_METER, expect=(proto.RSP_METER_FRAME,)).payload)
 
-    def waveform(self, mask: int = proto.WAVE_MASK_CH1) -> List[proto.Waveform]:
+    def waveform(self, mask: int = proto.WAVE_MASK_CH1,
+                 newer_than: Optional[int] = None) -> List[proto.Waveform]:
         """One capture: a Waveform per channel in `mask` (bit0 CH1, bit1 CH2),
         CH1 first, all from the same acquisition (same frame_id).
 
         Raises Nak NO_CAPTURE_DATA when the scope has no real capture (never a
         demo trace), UNSUPPORTED_IN_MODE outside scope mode, NOT_READY if no
-        tear-free copy could be taken."""
+        tear-free copy could be taken.
+
+        newer_than (stage-315): the frame_id the caller holds. When the record
+        in force has that id the device sends nothing but Nak NO_NEW_DATA (not
+        an error: ask again later). Firmware before stage-315 refuses that
+        request form (BAD_LENGTH); the call then asks with the one-byte form,
+        and so does every later call on this connection, so the caller can get
+        the record it holds again and must still compare frame ids."""
         if not isinstance(mask, int) or not 1 <= mask <= 3:
             raise ValueError(f"channel mask {mask!r}: 1 = CH1, 2 = CH2, 3 = both")
         count = bin(mask).count("1")
-        frames = self.request_many(proto.CMD_GET_WAVEFORM, bytes([mask]),
-                                   expect=(proto.RSP_WAVEFORM_FRAME,), count=count)
+        expect = (proto.RSP_WAVEFORM_FRAME,)
+        frames = None
+        if newer_than is not None and not self._wave_one_byte:
+            if not isinstance(newer_than, int) or not 0 <= newer_than <= 0xFFFFFFFF:
+                raise ValueError(f"newer_than {newer_than!r}: a frame id, 0..0xFFFFFFFF")
+            try:
+                frames = self.request_many(proto.CMD_GET_WAVEFORM,
+                                           bytes([mask]) + newer_than.to_bytes(4, "little"),
+                                           expect=expect, count=count)
+            except Nak as e:
+                if e.code != proto.ERR_BAD_LENGTH:
+                    raise
+                self._wave_one_byte = True      # old firmware: one-byte form from now on
+        if frames is None:
+            frames = self.request_many(proto.CMD_GET_WAVEFORM, bytes([mask]),
+                                       expect=expect, count=count)
         waves = [proto.parse_waveform(f.payload) for f in frames]
         wanted = [c for c in (0, 1) if mask & (1 << c)]
         if [w.channel for w in waves] != wanted:

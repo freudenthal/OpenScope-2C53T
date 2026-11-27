@@ -44,6 +44,11 @@ saying how far to trust them; there is no per-unit calibration and no measured z
 counts give amplitudes (Vpp), not absolute volts. `NO_CAPTURE_DATA` means the scope has no real
 capture — it never sends its demo trace. `scope --frames N` counts only new captures (new
 `frame_id`) and gives up, keeping what it got, when acquisition is stopped or held.
+`Device.waveform(mask, newer_than=frame_id)` (library 0.7.0, firmware from stage-315) sends
+nothing but NAK `NO_NEW_DATA` when the record in force is the one you hold: not an error, ask
+again later. Older firmware refuses that request form; the library then uses the plain request
+for the rest of the connection, so keep comparing `frame_id`. After a NAK the library sends the
+next request at once (no 60 ms resync wait; that wait stays after a timeout).
 
 ## Calibration backup (`openscope backup`)
 The MCU flash page `0x08006000` (4096 bytes) holds the calibration of the unit. If it is lost,
@@ -164,7 +169,7 @@ Exit codes: 0 updated and verified; 1 no unit found; 2 refused (nothing written)
 verify found differences. From Python: `openscope.update.run_update()`, `run_first_install()`,
 `run_stock_install()`, `probe_firmware()`, `openscope.firmware` (`Manifest`, `make_manifest`,
 `check_image`, `check_running`, `check_running_shell`, `check_stock_image`) and `openscope.iapdrive`
-(`find_iap_drive`, `copy_image`). Library version 0.5.0 adds these; 0.6.0 adds the stage-205 paths; 0.6.1 reports a port lost during a backup as a backup error (G-410). The drive search works on
+(`find_iap_drive`, `copy_image`). Library version 0.5.0 adds these; 0.6.0 adds the stage-205 paths; 0.6.1 reports a port lost during a backup as a backup error (G-410); 0.7.0 adds `waveform(newer_than=)` (stage-315). The drive search works on
 Windows only.
 
 ## GUI (`openscope-gui`)

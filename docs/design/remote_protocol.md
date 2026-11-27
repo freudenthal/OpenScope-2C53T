@@ -219,7 +219,7 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | `0x0A` | `BUTTON` | `u8 button_id` | exists; **handler is a TODO stub** (`esp_comm.c:222`) — needs to `xQueueSend` to the input queue |
 | `0x20` | `SUBSCRIBE` | `u8 stream_id`, `u16 interval_ms` | 0 interval = unsubscribe |
 | `0x21` | `GET_METER` | — | one-shot meter reading |
-| `0x22` | `GET_WAVEFORM` | `u8 channel_mask` | bit0 = CH1, bit1 = CH2 |
+| `0x22` | `GET_WAVEFORM` | `u8 channel_mask`, or `u8 channel_mask`, `u32 newer_than` (stage-315) | bit0 = CH1, bit1 = CH2. With `newer_than`: when the record in force has `frame_id == newer_than`, the reply is NAK `NO_NEW_DATA` and no frame (no copy); else the frames, as with 1 byte. `newer_than` 0 never matches. Other lengths: `BAD_LENGTH`. An image before stage-315 refuses the 5-byte form with `BAD_LENGTH`, so a host falls back to 1 byte |
 | `0x23` | `GET_SCOPE_STATE` | — | full `scope_state_t` snapshot |
 | `0x24` | `SET_MODE` | `u8 device_mode` | 0=scope 1=meter 2=siggen 3=settings. The unit changes mode by injected MENU presses, one at a time. If a press does not land in 0.8 s: `NAK NOT_READY` + `u8 mode_reached` (stage-300; the presses before it acted, so the unit can be between the start and the target; older firmware sent the code only) |
 | `0x25` | `SET_TIMEBASE` | `u8 index` | index into `timebase_table[]`, 0..20 |
@@ -250,6 +250,12 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 Add error codes to the existing `ESP_ERR_*` list for `UNSUPPORTED_IN_MODE` and
 `NO_CAPTURE_DATA`. **`NO_CAPTURE_DATA` is the correct reply when `fpga_data_ready()` is false.**
 Never substitute the demo waveform.
+
+Stage-315 adds `0x0E NO_NEW_DATA`: the reply to `GET_WAVEFORM` with `newer_than` equal to the
+id of the record in force. It is not an error: the host has that record and asks again later.
+A NAK is a complete reply (the firmware checks the whole request before it answers), so a host
+sends its next request at once after a NAK; it waits for the gap timeout only after a timeout.
+Codes in use: `0x01`–`0x0E` (`0x0A` reserved, never sent).
 
 #### Streams (for `SUBSCRIBE`)
 
@@ -508,6 +514,7 @@ Where the implementation departs from, or sharpens, the design above:
 | `GET_WAVEFORM` coherence | — | `spi3 frame`'s generation bracket: CH1+CH2 copied into the shell scratch under one unchanged even `fpga_acq_frame_generation()`; `frame_id` is that generation | RAM-only, acquisition never parked; one request = one capture on both channels; no new static RAM (+4 B bss) |
 | `timebase_idx` | `scope_state` index | the reg 0x01 code in force (`fpga_acq_rate_idx_get()`); rate withheld when the display disagrees | the samples were taken at the hardware's code (the 2026-08-19 divergence) |
 | `GET_WAVEFORM` gates | — | `UNSUPPORTED_IN_MODE` outside scope mode; `NOT_READY` if no tear-free copy in 8 tries; `BAD_ARG` for mask 0 or bits above CH2; all channels validated before the first byte | the buffers are not live outside scope mode; never CH1 followed by a NAK |
+| `GET_WAVEFORM` newer_than (stage-315) | — | 5-byte form `u8 mask, u32 newer_than`; `NO_NEW_DATA` (`0x0E`) when the record in force has that id, from an id read with no copy (`remote_waveform_id()`: the same mode and data checks, 0 = no record, then the provider names the refusal) and again after the copy | a host that polls faster than the record rate gets a 6-byte NAK instead of a copy of a record it has (stage-315 bench: 89 % of the GUI's transfers at 0x10 were such copies) |
 | Version | `"0.2.0-dev"` | the build string | the constant was stale |
 
 Transport health (issue #39): the Artery CDC class ignores `SET_CONTROL_LINE_STATE`, so a
@@ -651,6 +658,7 @@ calculated from it.
 * Level 1 = this stage: sections 1-4 and 7, `SET_PROBE`, every command before them.
 * Level 2 = stage-272: `SET_METER_MODE` and section 5 (§9.3).
 * Level 3 = stage-282: `GET_SIGGEN`, `SET_SIGGEN` and section 6 (§9.4).
+* Level 4 = stage-315: `GET_WAVEFORM` `newer_than` and NAK `NO_NEW_DATA` (§3.4).
 * Raise the level by 1 in the change that adds a command, a section or a field that the GUI
   uses. Never lower it. A fix that does not change the link does not raise it.
 * The GUI states the lowest level that it needs. Below that level it asks for a firmware

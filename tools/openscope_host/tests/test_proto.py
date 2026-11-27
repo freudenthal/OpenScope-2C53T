@@ -198,6 +198,20 @@ class TestWaveform(unittest.TestCase):
             with self.assertRaises(ValueError):
                 proto.channel_mask(bad)
 
+    def test_no_new_data_code(self):
+        """Stage-315: NAK 0x0E NO_NEW_DATA (esp_comm.h ESP_ERR_NO_NEW_DATA), and the
+        BAD_LENGTH code the waveform fallback keys on."""
+        self.assertEqual(proto.ERRORS[proto.ERR_NO_NEW_DATA], "NO_NEW_DATA")
+        self.assertEqual(proto.ERR_NO_NEW_DATA, 0x0E)
+        self.assertEqual(proto.ERRORS[proto.ERR_BAD_LENGTH], "BAD_LENGTH")
+        self.assertEqual(proto.nak_name(bytes([0x0E])), "NO_NEW_DATA")
+        self.assertIn("not an error", proto.NAK_HINTS["NO_NEW_DATA"])
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                               "firmware", "src", "drivers", "esp_comm.h"), encoding="utf-8") as f:
+            hdr = f.read()
+        self.assertRegex(hdr, r"#define ESP_ERR_NO_NEW_DATA\s+0x0E\b")
+        self.assertRegex(hdr, r"#define ESP_ERR_BAD_LENGTH\s+0x03\b")
+
 
 class TestPeriodEstimate(unittest.TestCase):
     def test_sine_and_square(self):

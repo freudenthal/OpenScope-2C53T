@@ -69,7 +69,10 @@ ERRORS = {
     0x0B: "NO_CAPTURE_DATA",
     0x0C: "UNSUPPORTED_IN_MODE",
     0x0D: "BAD_ARG",
+    0x0E: "NO_NEW_DATA",       # stage-315: not an error (GET_WAVEFORM newer_than)
 }
+ERR_BAD_LENGTH = 0x03
+ERR_NO_NEW_DATA = 0x0E
 
 # button_id_t (firmware/src/ui/ui.h) == ESP_BTN_* (esp_comm.h)
 BUTTONS = {
@@ -1251,6 +1254,8 @@ NAK_HINTS = {
                  "acquisition task would not pause for); nothing changed, try again",
     "BAD_ARG": "a value is out of range; nothing changed",
     "UNSUPPORTED": "this firmware does not implement the request",
+    "NO_NEW_DATA": "the scope has no record newer than the one asked about (stopped, held, or "
+                   "no new capture yet); not an error, ask again later",
 }
 # A hint that depends on the command (looked up before NAK_HINTS).
 NAK_HINTS_BY_CMD = {

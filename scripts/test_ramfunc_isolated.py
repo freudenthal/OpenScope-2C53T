@@ -16,7 +16,10 @@ proves, on the linked ELF, that no branch from a RAM function leaves RAM, so
 a toolchain change cannot bring the bug back silently.
 
 It builds `make guest` into its own BUILD_DIR (the layout fwapply installs),
-then disassembles every function placed in SRAM. test_checker_catches_the_
+then disassembles every function placed in SRAM. Stage-320: it also builds
+`make guest-coldtrace` (the image the unit runs and the releases ship) and
+runs the same ELF checks and the raw .bin check on it, because that image
+says in DESCRIPTION section 7 that it is a safe CDC installer. test_checker_catches_the_
 release_pattern feeds the checker the exact shape of the bad code and
 requires it to fail.
 
@@ -71,6 +74,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 FIRMWARE = REPO / "firmware"
 BUILD_DIR = "build-gate-ramfunc"
+SHIPPED_TARGET = "guest-coldtrace"          # stage-320: section 7 flags bit 0 says "safe installer"
+SHIPPED_BUILD_DIR = "build-gate-ramfunc-coldtrace"
 RAM_LO, RAM_HI = 0x20000000, 0x20040000
 
 NM = "arm-none-eabi-nm"
@@ -130,29 +135,38 @@ def ram_func_symbols(elf: Path) -> set:
     return addrs
 
 
-def build_guest() -> Path:
+def build_guest(target: str = "guest", build_dir: str = BUILD_DIR) -> Path:
     env = dict(os.environ)
-    subprocess.run(["make", "guest", f"BUILD_DIR={BUILD_DIR}"], cwd=FIRMWARE, env=env,
+    subprocess.run(["make", target, f"BUILD_DIR={build_dir}"], cwd=FIRMWARE, env=env,
                    capture_output=True, text=True, check=True)
-    return FIRMWARE / BUILD_DIR / "firmware.elf"
+    return FIRMWARE / build_dir / "firmware.elf"
 
 
-_GUEST_ELF = None
+_ELVES = {}
 
 
-def guest_elf() -> Path:
-    """One `make guest` per run, shared by the ELF and the raw-.bin classes."""
-    global _GUEST_ELF
-    if _GUEST_ELF is None:
+def _built(target: str, build_dir: str) -> Path:
+    """One build of `target` per run, shared by the classes that need it."""
+    if target not in _ELVES:
         for tool in (NM, OBJDUMP, "make"):
             if shutil.which(tool) is None:
                 raise unittest.SkipTest(f"{tool} not found: cannot inspect the RAM installer "
                                         f"-- this is MISSING COVERAGE, not a pass")
         try:
-            _GUEST_ELF = build_guest()
+            _ELVES[target] = build_guest(target, build_dir)
         except subprocess.CalledProcessError as e:
-            raise AssertionError(f"make guest failed:\n{e.stdout[-2000:]}\n{e.stderr[-2000:]}")
-    return _GUEST_ELF
+            raise AssertionError(f"make {target} failed:\n{e.stdout[-2000:]}\n{e.stderr[-2000:]}")
+    return _ELVES[target]
+
+
+def guest_elf() -> Path:
+    """One `make guest` per run, shared by the ELF and the raw-.bin classes."""
+    return _built("guest", BUILD_DIR)
+
+
+def shipped_elf() -> Path:
+    """One `make guest-coldtrace` per run (stage-320)."""
+    return _built(SHIPPED_TARGET, SHIPPED_BUILD_DIR)
 
 
 # ── Raw .bin checker ───────────────────────────────────────────────────────
@@ -547,6 +561,32 @@ class TestRawBinGuest(unittest.TestCase):
         self.assertEqual(len(bad), 1, bad)
         self.assertIn(f"bl to 0x{r.edata + 0x100:08X}", bad[0])
         self.assertIn("leaves the RAM image", bad[0])
+
+
+class TestShippedTarget(TestRamfuncIsolated):
+    """Stage-320: the same ELF checks on `make guest-coldtrace`, plus the raw
+    .bin check that cdcflash.py and a release check run on the file. Its
+    DESCRIPTION section 7 says "safe CDC installer" (flags bit 0); this class
+    is what makes that true for every build of the tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.elf = shipped_elf()
+        cls.report = check_raw_bin((cls.elf.parent / "firmware.bin").read_bytes())
+
+    def test_raw_bin_is_green(self):
+        r = self.report
+        self.assertTrue(r.walked, "the installer of the shipped image was not found in its bytes")
+        self.assertEqual(r.violations, [], "installer leaves RAM:\n  " + "\n  ".join(r.violations))
+        self.assertEqual(set(r.functions), ram_func_symbols(self.elf))
+
+    def test_flag_source_is_guest_only(self):
+        """The flag is set under GUEST_BUILD only (fw_loader installs at
+        0x08007000, the factory IAP slot): the app build must not say it."""
+        src = (FIRMWARE / "src" / "drivers" / "usb_debug.c").read_text(encoding="utf-8")
+        i = src.index("o->id_flags = ESP_DESC_ID_FLAG_SAFE_INSTALLER;")
+        self.assertIn("#ifdef GUEST_BUILD", src[max(0, i - 600):i])
+        self.assertIn("o->id_flags = 0u;", src[i:i + 200])
 
 
 class TestRawBinRelease(unittest.TestCase):

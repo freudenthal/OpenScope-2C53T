@@ -9874,6 +9874,15 @@ static void remote_description(esp_description_t *o)
     cal_backup_read_uid(o->uid);
     o->build_target = OPENSCOPE_BUILD_TARGET;
     o->git_rev      = OPENSCOPE_GIT_REV;
+    /* stage-320: fw_loader installs at 0x08007000 only, so only a guest build
+     * (the layout of the factory IAP slot) may say that it is a safe
+     * installer. The strict gate checks the RAM installer of `make guest`
+     * and of `make guest-coldtrace` (test_ramfunc_isolated.py). */
+#ifdef GUEST_BUILD
+    o->id_flags = ESP_DESC_ID_FLAG_SAFE_INSTALLER;
+#else
+    o->id_flags = 0u;
+#endif
     /* stage-272: section 5, from the LCD's own table (meter_modes[]) */
     o->meter_n = ESP_METER_FUNCTIONS;
     for (uint8_t f = 0; f < ESP_METER_FUNCTIONS; f++) {

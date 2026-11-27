@@ -229,6 +229,7 @@ static void desc_defaults(void)
         fake_desc.uid[i] = (uint8_t)(0xA0 + i);
     fake_desc.build_target = "guest-coldtrace";
     fake_desc.git_rev = "0a1af35-dirty";
+    fake_desc.id_flags = ESP_DESC_ID_FLAG_SAFE_INSTALLER;
     memset(&fake_state, 0, sizeof(fake_state));
     fake_state.ch[0].probe = 10;
     fake_state.ch[1].probe = 1;
@@ -913,8 +914,9 @@ static void test_description_layout(void)
     esp_comm_set_control_provider(&ctl_ops);
     CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n) == ESP_RSP_DESCRIPTION, "DESCRIPTION reply");
     /* 239 B of sections 1-4, + 3 + 12 + 2 + (1 + 15) + (1 + 13) of section 7 */
-    CHECK(n == 239 + 3 + 12 + 2 + 16 + 14, "286 bytes");
-    CHECK(ESP_DESCRIPTION_LEN == 867, "the largest reply is 867 bytes (stage-282)");
+    CHECK(n == 239 + 3 + 12 + 2 + 16 + 14 + 1, "287 bytes");
+    CHECK(ESP_DESCRIPTION_LEN == 868, "the largest reply is 868 bytes (stage-320)");
+    CHECK(ESP_DESC_IDENTITY_MAX == 79, "section 7 at most 79 bytes (stage-320 flags)");
     CHECK(pl[0] == ESP_DESCRIPTION_VERSION, "version byte");
 
     /* walk the sections the way a host does */
@@ -953,9 +955,11 @@ static void test_description_layout(void)
             CHECK(len == 2 && d[0] == 10 && d[1] == 1, "probe 10 / unknown 7 sent as 1");
         } else if (id == ESP_DESC_SEC_IDENTITY) {
             seen |= 16;
-            CHECK(len == 12 + 2 + 16 + 14, "identity len = bytes written");
+            CHECK(len == 12 + 2 + 16 + 14 + 1, "identity len = bytes written");
             CHECK(d[0] == 0xA0 && d[11] == 0xAB, "uid bytes in order");
-            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 4, "api level 4 (stage-315)");
+            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 5, "api level 5 (stage-320)");
+            CHECK(d[44] == ESP_DESC_ID_FLAG_SAFE_INSTALLER && ESP_DESC_ID_FLAG_SAFE_INSTALLER == 1u,
+                  "flags after the rev: bit 0 safe installer (stage-320)");
             CHECK(d[14] == 15 && memcmp(d + 15, "guest-coldtrace", 15) == 0, "target");
             CHECK(d[30] == 13 && memcmp(d + 31, "0a1af35-dirty", 13) == 0, "git rev");
         }
@@ -1286,20 +1290,23 @@ static void test_description_identity_texts(void)
     esp_comm_set_control_provider(&ctl_ops);
     fake_desc.build_target = long_target;
     fake_desc.git_rev = 0;
+    fake_desc.id_flags = 0;                              /* stage-320: not a safe installer */
     CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n) == ESP_RSP_DESCRIPTION, "DESCRIPTION reply");
     const uint8_t *d = pl + 239;                         /* section 7 header */
     CHECK(d[0] == ESP_DESC_SEC_IDENTITY, "section 7 after the probe section");
-    CHECK(rd_u16(d + 1) == 12 + 2 + 1 + 31 + 1, "len: target cut to 31, empty rev");
+    CHECK(rd_u16(d + 1) == 12 + 2 + 1 + 31 + 1 + 1, "len: target cut to 31, empty rev, flags");
     CHECK(d[3 + 14] == 31 && memcmp(d + 3 + 15, long_target, 31) == 0, "target cut to 31");
     CHECK(d[3 + 46] == 0, "NULL rev sent empty");
-    CHECK(n == 239 + 3 + 47, "reply ends after the empty rev");
+    CHECK(d[3 + 47] == 0, "flags 0 sent as 0 (stage-320)");
+    CHECK(n == 239 + 3 + 48, "reply ends after the flags byte");
 
     fake_desc.build_target = "x";
     fake_desc.git_rev = "0123456789abcdef0123456789abcdef0123";   /* 36 */
     CHECK(request(ESP_CMD_GET_DESCRIPTION, 0, 0, pl, &n) == ESP_RSP_DESCRIPTION, "DESCRIPTION reply 2");
     CHECK(d[3 + 14] == 1 && d[3 + 15] == 'x', "short target");
     CHECK(d[3 + 16] == 31 && memcmp(d + 3 + 17, fake_desc.git_rev, 31) == 0, "rev cut to 31");
-    CHECK(n == 239 + 3 + 12 + 2 + 2 + 32, "reply length");
+    CHECK(d[3 + 48] == 0, "flags byte right after the cut rev");
+    CHECK(n == 239 + 3 + 12 + 2 + 2 + 32 + 1, "reply length");
     desc_defaults();
 }
 

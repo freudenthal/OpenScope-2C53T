@@ -818,6 +818,7 @@ _DESC_SIGGEN_FIXED = struct.Struct("<BIIIHHBBB")    # output_path .. duty_max, n
 DESC_METER_NAME_MAX = 15    # name and unit bytes, as the firmware cuts them
 DESC_METER_UNIT_MAX = 7
 DESC_UID_LEN = 12
+ID_FLAG_SAFE_INSTALLER = 0x01   # section 7 flags bit 0 (stage-320): fwload + fwapply may install
 DESC_TEXT_MAX = 31          # target and git revision bytes, as the firmware cuts them
 _DESC_ENTRY = struct.Struct("<IB")          # u32 value, u8 tier
 _DESC_TRIGGER = struct.Struct("<hhBHHBBb")  # 12 bytes
@@ -858,6 +859,14 @@ class Identity:
     api_level: int                  # remote_protocol.md §9.2: raised when the GUI gets new link features
     target: str                     # make goal, e.g. "guest-coldtrace"
     git_rev: str                    # e.g. "0a1af35", "0a1af35-dirty", "unknown"
+    flags: Optional[int] = None     # stage-320 flags byte; None = firmware that sends none
+
+    @property
+    def safe_installer(self) -> bool:
+        """Section 7 flags bit 0: `fwload` + `fwapply` of the running image
+        may install a guest image (its RAM installer is gate-checked). No
+        flags byte reads as 0 (remote_protocol.md §9.2)."""
+        return bool((self.flags or 0) & ID_FLAG_SAFE_INSTALLER)
 
     @property
     def uid_words(self) -> Tuple[int, int, int]:
@@ -1078,8 +1087,9 @@ def _parse_identity(data: bytes) -> Identity:
         raise ProtocolError("DESCRIPTION identity section too short")
     level = struct.unpack_from("<H", data, DESC_UID_LEN)[0]
     target, pos = text(DESC_UID_LEN + 2, "target")
-    rev, _ = text(pos, "git revision")
-    return Identity(bytes(data[:DESC_UID_LEN]), level, target, rev)
+    rev, pos = text(pos, "git revision")
+    flags = data[pos] if pos < len(data) else None      # stage-320; later fields are ignored
+    return Identity(bytes(data[:DESC_UID_LEN]), level, target, rev, flags)
 
 
 def _parse_meter(data: bytes) -> Tuple[MeterFunction, ...]:
@@ -1210,7 +1220,8 @@ def encode_description(d: Description) -> bytes:
         tgt = i.target.encode("ascii")[:DESC_TEXT_MAX]
         rev = i.git_rev.encode("ascii")[:DESC_TEXT_MAX]
         section(DESC_SEC_IDENTITY, bytes(i.uid) + struct.pack("<H", i.api_level)
-                + bytes([len(tgt)]) + tgt + bytes([len(rev)]) + rev)
+                + bytes([len(tgt)]) + tgt + bytes([len(rev)]) + rev
+                + (bytes([i.flags]) if i.flags is not None else b""))
     if d.meter_functions:
         body = bytearray([len(d.meter_functions)])
         for m in d.meter_functions:

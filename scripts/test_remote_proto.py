@@ -253,6 +253,21 @@ MUTATIONS: tuple[Mutation, ...] = (
         new="            esp_comm_send_nak(ESP_ERR_NO_CAPTURE_DATA);\n            return;\n        }\n    }",
     ),
     Mutation(
+        name="description: section 7 flags byte not sent (stage-320)",
+        old="    *p++ = d.id_flags;                  /* stage-320 */\n",
+        new="",
+    ),
+    Mutation(
+        name="description: section 7 flags sent as a constant 1 (stage-320)",
+        old="    *p++ = d.id_flags;                  /* stage-320 */",
+        new="    *p++ = 1u;",
+    ),
+    Mutation(
+        name="description: section 7 flags byte before the texts (stage-320)",
+        old="    put_u16(p, ESP_API_LEVEL); p += 2;\n",
+        new="    put_u16(p, ESP_API_LEVEL); p += 2;\n    *p++ = d.id_flags;\n",
+    ),
+    Mutation(
         name="waveform: sample count bound removed",
         old="ch->count != 0 && ch->count <= ESP_WAVE_MAX_SAMPLES;",
         new="ch->count != 0;",

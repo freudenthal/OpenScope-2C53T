@@ -173,6 +173,8 @@ void shim_set_desc_identity(const uint8_t *uid, const char *target, const char *
     if (target) { strncpy(id_target, target, sizeof id_target - 1); ds.build_target = id_target; } else ds.build_target = 0;
     if (rev) { strncpy(id_rev, rev, sizeof id_rev - 1); ds.git_rev = id_rev; } else ds.git_rev = 0;
 }
+/* stage-320: section 7 flags (bit 0 safe CDC installer). */
+void shim_set_desc_id_flags(int flags) { ds.id_flags = (uint8_t)flags; }
 static void desc_init(void)
 {
     memset(&ds, 0, sizeof ds);

@@ -515,6 +515,7 @@ Where the implementation departs from, or sharpens, the design above:
 | `timebase_idx` | `scope_state` index | the reg 0x01 code in force (`fpga_acq_rate_idx_get()`); rate withheld when the display disagrees | the samples were taken at the hardware's code (the 2026-08-19 divergence) |
 | `GET_WAVEFORM` gates | — | `UNSUPPORTED_IN_MODE` outside scope mode; `NOT_READY` if no tear-free copy in 8 tries; `BAD_ARG` for mask 0 or bits above CH2; all channels validated before the first byte | the buffers are not live outside scope mode; never CH1 followed by a NAK |
 | `GET_WAVEFORM` newer_than (stage-315) | — | 5-byte form `u8 mask, u32 newer_than`; `NO_NEW_DATA` (`0x0E`) when the record in force has that id, from an id read with no copy (`remote_waveform_id()`: the same mode and data checks, 0 = no record, then the provider names the refusal) and again after the copy | a host that polls faster than the record rate gets a 6-byte NAK instead of a copy of a record it has (stage-315 bench: 89 % of the GUI's transfers at 0x10 were such copies) |
+| Section 7 flags (stage-320) | — | `u8 flags` after the revision; bit 0 safe CDC installer, set under `GUEST_BUILD` only | the host picks the update path from the link: `fwload`/`fwapply` runs the installer of the running image, and only a checked one may run it (issue #42) |
 | Version | `"0.2.0-dev"` | the build string | the constant was stale |
 
 Transport health (issue #39): the Artery CDC class ignores `SET_CONTROL_LINE_STATE`, so a
@@ -642,12 +643,17 @@ u16    api_level     see below
 u8     target_len    then char target[target_len]: the make goal, e.g. "guest-coldtrace"
 u8     rev_len       then char rev[rev_len]: git revision, e.g. "0a1af35", "0a1af35-dirty",
                      "unknown" (a build outside git)
+u8     flags         stage-320; a host that reads no flags byte takes 0.
+                     bit 0 = safe CDC installer: `fwload` + `fwapply` of this image may
+                     install a guest image (set in guest builds only; the strict gate
+                     checks the RAM installer of `make guest` and `make guest-coldtrace`,
+                     `scripts/test_ramfunc_isolated.py`)
 ```
 
 The texts have no NUL and are cut to 31 bytes. Fields added later go at the end; a host reads
 the fields it knows and ignores the rest. The reply is 280 bytes for "guest-coldtrace" and a
 7-digit revision (286 with "-dirty"), 320 bytes at most (stage-272 appends section 5: 444
-bytes, 610 at most, §9.3). The USB serial number that Windows shows is made from the
+bytes, 610 at most, §9.3; stage-320 adds the flags byte: one more). The USB serial number that Windows shows is made from the
 same ID by the vendor CDC code (`cdc_desc.c` `get_serial_num()`): 8 hex digits of
 `(ID1 + ID3) mod 2^32`, then 4 hex digits of `ID2 >> 16`. It is a hash: the ID cannot be
 calculated from it.
@@ -659,6 +665,8 @@ calculated from it.
 * Level 2 = stage-272: `SET_METER_MODE` and section 5 (§9.3).
 * Level 3 = stage-282: `GET_SIGGEN`, `SET_SIGGEN` and section 6 (§9.4).
 * Level 4 = stage-315: `GET_WAVEFORM` `newer_than` and NAK `NO_NEW_DATA` (§3.4).
+* Level 5 = stage-320: section 7 `flags` (bit 0 safe CDC installer: the update wizard offers
+  the update over USB with no key presses, `openscope update --path auto`).
 * Raise the level by 1 in the change that adds a command, a section or a field that the GUI
   uses. Never lower it. A fix that does not change the link does not raise it.
 * The GUI states the lowest level that it needs. Below that level it asks for a firmware

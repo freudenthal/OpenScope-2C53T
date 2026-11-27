@@ -92,6 +92,7 @@ def _build(esp_comm_c):
     L.shim_set_desc_range.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
     L.shim_set_scope_probe.argtypes = [ctypes.c_int, ctypes.c_int]
     L.shim_set_desc_identity.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+    L.shim_set_desc_id_flags.argtypes = [ctypes.c_int]
     L.shim_set_desc_meter.argtypes = [ctypes.c_int]
     L.shim_set_desc_siggen.argtypes = [ctypes.c_int, ctypes.c_int]
     L.shim_siggen_keys.argtypes = [ctypes.c_int]
@@ -1161,6 +1162,7 @@ def desc_device():
     L.shim_set_desc_range(0, 2, 5555, 0)                # tier NONE: no volts meaning
     L.shim_set_scope_probe(0, 10)
     L.shim_set_desc_identity(UNIT1_UID, b"guest-coldtrace", b"0a1af35-dirty")
+    L.shim_set_desc_id_flags(1)                         # stage-320: a guest build
     return dev
 
 
@@ -1199,15 +1201,30 @@ class TestDescription(unittest.TestCase):
         self.assertEqual((d.trigger.code(0), d.trigger.code(-100), d.trigger.record_offset), (128, 4, -28))
         self.assertEqual(d.skipped, ())
         # stage-190: section 7 through the firmware encoder
-        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 4, "guest-coldtrace", "0a1af35-dirty"))
-        self.assertEqual(d.api_level, 4)
+        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 5, "guest-coldtrace", "0a1af35-dirty", 1))
+        self.assertEqual(d.api_level, 5)
         self.assertEqual(d.identity.usb_serial, "0B41262E6E00")
+        self.assertTrue(d.identity.safe_installer)
+
+    def test_flags_byte_through_the_firmware_encoder(self):
+        """stage-320: section 7 flags. 0 = not a safe installer (an app
+        build); the stage-315 library reads the same section and ignores the
+        byte (remote_protocol.md §9.2: fields go at the end)."""
+        dev = desc_device()
+        dev.link.L.shim_set_desc_id_flags(0)
+        i = dev.description(refresh=True).identity
+        self.assertEqual(i.flags, 0)
+        self.assertFalse(i.safe_installer)
+        raw = dev.request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
+        old = old_proto("a97a9ae1").parse_description(raw).identity
+        self.assertEqual((old.uid, old.api_level, old.target, old.git_rev),
+                         (UNIT1_UID, 5, "guest-coldtrace", "0a1af35-dirty"))
 
     def test_identity_texts_cut_and_null_through_the_firmware_encoder(self):
         dev = desc_device()
         dev.link.L.shim_set_desc_identity(UNIT1_UID, b"g" * 40, None)
         i = dev.description(refresh=True).identity
-        self.assertEqual((i.target, i.git_rev, i.api_level), ("g" * 31, "", 4))
+        self.assertEqual((i.target, i.git_rev, i.api_level, i.flags), ("g" * 31, "", 5, 1))
 
     def test_stage086_host_skips_section_7(self):
         old = old_proto("0a1af35")
@@ -1223,7 +1240,8 @@ class TestDescription(unittest.TestCase):
             self.assertEqual(rc, 0, argv)
             self.assertIn("unit ID   0374920E 6E008000 07CC9420 (USB serial 0B41262E6E00)", out)
             self.assertIn("build     guest-coldtrace at git 0a1af35-dirty", out)
-            self.assertIn("API level 4", out)
+            self.assertIn("API level 5", out)
+            self.assertIn("installer safe for an update over USB", out)
 
     def test_cli_info_on_firmware_without_description(self):
         dev = desc_device()
@@ -1331,7 +1349,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual([f.unit for f in d.meter_functions],
                          ["V", "V", "mA", "A", "mA", "A", "kOhm", "Ohm", "V", "nF", "C"])
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 4)
+        self.assertEqual(d.api_level, 5)
 
     def test_older_hosts_skip_section_5(self):
         raw = meter_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
@@ -1340,7 +1358,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))
         d270 = old_proto("c78f889").parse_description(raw)       # stage-270 library (has section 7)
         self.assertEqual(d270.skipped, (5,))
-        self.assertEqual(d270.identity.api_level, 4)
+        self.assertEqual(d270.identity.api_level, 5)
 
     def test_set_by_name_or_id_reaches_the_provider(self):
         dev = meter_device()
@@ -1447,14 +1465,14 @@ class TestSiggen(unittest.TestCase):
         self.assertEqual((g.freq_min_mhz, g.freq_max_mhz, g.freq_step_mhz), (1000, 50_000_000, 1000))
         self.assertEqual((g.amp_max_mvpp, g.amp_step_mv, g.duty_min, g.duty_max), (3000, 100, 0, 100))
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 4)
+        self.assertEqual(d.api_level, 5)
 
     def test_older_hosts_skip_section_6(self):
         raw = siggen_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
         d272 = old_proto("7c6df335").parse_description(raw)      # stage-272 library (has section 5)
         self.assertEqual(d272.skipped, (6,))
         self.assertEqual(len(d272.meter_functions), 11)
-        self.assertEqual(d272.identity.api_level, 4)
+        self.assertEqual(d272.identity.api_level, 5)
         d086 = old_proto("0a1af35").parse_description(raw)       # stage-086 library
         self.assertEqual(d086.skipped, (7, 5, 6))
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))

@@ -181,7 +181,9 @@ class TestOldImage(Base):
                           report=b.report, hooks=b.hooks())
         self.assertTrue(r.ok, r.problems)
         self.assertEqual((r.path, r.probe), ("A", up.SHELL_ONLY))
-        self.assertEqual(b.frames_at_copy, [proto.CMD_STATUS])         # no binary request after the probe
+        # stage-320: the path choice probes too, so two STATUS probes (path choice,
+        # backup) and no other binary request
+        self.assertEqual(b.frames_at_copy, [proto.CMD_STATUS, proto.CMD_STATUS])
         self.assert_read_only_lines(b.lines_at_copy)
         info = cb.read_info(r.before_backup)
         self.assertIs(info["firmware"]["binary_protocol"], False)

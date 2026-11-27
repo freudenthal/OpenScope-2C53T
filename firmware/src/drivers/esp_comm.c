@@ -848,6 +848,7 @@ static void handle_get_description(const esp_packet_t *pkt)
     put_u16(p, ESP_API_LEVEL); p += 2;
     p = put_text(p, d.build_target, ESP_DESC_TEXT_MAX);
     p = put_text(p, d.git_rev, ESP_DESC_TEXT_MAX);
+    *p++ = d.id_flags;                  /* stage-320 */
     put_u16(&ident[1], (uint16_t)(p - ident - 3));
 
     /* stage-272: meter functions, after section 7 (a host walks by id). */

@@ -454,8 +454,12 @@ typedef struct {
  *               0x1FFFF7E8 / EC / F0, each little-endian, as `mem read`
  *               shows them), u16 api_level (ESP_API_LEVEL), u8 target_len,
  *               char target[target_len], u8 rev_len, char rev[rev_len]
- *               (no NUL; each text cut to ESP_DESC_TEXT_MAX). Fields added
- *               later go at the end.
+ *               (no NUL; each text cut to ESP_DESC_TEXT_MAX), u8 flags
+ *               (stage-320; a host that reads no flags byte takes 0):
+ *               bit 0 ESP_DESC_ID_FLAG_SAFE_INSTALLER = `fwload` + `fwapply`
+ *               of this image may install a guest image (an image for
+ *               0x08007000 whose RAM installer the strict gate checks:
+ *               test_ramfunc_isolated.py). Fields added later go at the end.
  *   5 meter     (stage-272, sent after section 7; left out when the provider
  *               gives no functions) u8 n, then per function: u8 id (the
  *               SET_METER_MODE argument), u8 usable (1 = bench-checked on this
@@ -485,7 +489,8 @@ typedef struct {
 #define ESP_DESC_SEC_IDENTITY   7
 #define ESP_DESC_TEXT_MAX       31u     /* target and rev bytes on the wire */
 #define ESP_DESC_UID_LEN        12u
-#define ESP_DESC_IDENTITY_MAX   (ESP_DESC_UID_LEN + 2u + 1u + ESP_DESC_TEXT_MAX + 1u + ESP_DESC_TEXT_MAX) /* 78 */
+#define ESP_DESC_IDENTITY_MAX   (ESP_DESC_UID_LEN + 2u + 1u + ESP_DESC_TEXT_MAX + 1u + ESP_DESC_TEXT_MAX + 1u) /* 79 */
+#define ESP_DESC_ID_FLAG_SAFE_INSTALLER 0x01u   /* section 7 flags bit 0 (stage-320) */
 #define ESP_DESC_SEC_METER      5
 #define ESP_METER_FUNCTIONS     11      /* METER_SUBMODE_COUNT (usb_debug.c asserts) */
 #define ESP_DESC_METER_NAME_MAX 15u
@@ -497,7 +502,7 @@ typedef struct {
 #define ESP_DESC_SIGGEN_FIXED   20u     /* output_path .. duty_max, n */
 #define ESP_DESC_SIGGEN_MAX     (ESP_DESC_SIGGEN_FIXED + ESP_SIGGEN_WAVEFORMS * \
                                  (3u + ESP_DESC_SIGGEN_NAME_MAX))                   /* 254 */
-/* The largest reply: version + 7 section headers + the sections = 867. The
+/* The largest reply: version + 7 section headers + the sections = 868. The
  * identity, meter and siggen sections are shorter when the texts are: the
  * reply length is the bytes written. Sections 1-4 alone are 239 B (stage-086). */
 #define ESP_DESCRIPTION_LEN     (1u + 7u * 3u + ESP_DESC_TB_LEN + ESP_DESC_RANGES_LEN + \
@@ -512,8 +517,10 @@ typedef struct {
  *   3  stage-282: GET_SIGGEN, SET_SIGGEN, section 6 (the GUI generator panel,
  *      stage-285)
  *   4  stage-315: GET_WAVEFORM newer_than, NAK NO_NEW_DATA (the GUI scope
- *      poll; a host also finds it by the BAD_LENGTH fallback) */
-#define ESP_API_LEVEL           4
+ *      poll; a host also finds it by the BAD_LENGTH fallback)
+ *   5  stage-320: section 7 flags byte, bit 0 safe CDC installer (the GUI
+ *      update wizard offers the update over USB with no key presses) */
+#define ESP_API_LEVEL           5
 
 typedef struct {
     uint16_t samples_per_div;
@@ -532,6 +539,7 @@ typedef struct {
     uint8_t     uid[ESP_DESC_UID_LEN];
     const char *build_target;   /* NUL-terminated make goal, e.g. "guest-coldtrace" */
     const char *git_rev;        /* NUL-terminated, e.g. "0a1af35" or "0a1af35-dirty" */
+    uint8_t     id_flags;       /* stage-320: ESP_DESC_ID_FLAG_* */
     /* stage-272: section 5. meter_n 0 = no section; function i has id i.
      * NULL texts are sent empty. */
     uint8_t     meter_n;

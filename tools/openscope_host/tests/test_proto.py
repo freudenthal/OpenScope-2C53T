@@ -8,6 +8,7 @@ checksum comparison and requires a corrupted frame to slip through.
 from __future__ import annotations
 
 import os
+import re
 import struct
 import sys
 import unittest
@@ -448,6 +449,28 @@ class TestDescription(unittest.TestCase):
         self.assertEqual(back.identity.uid_hex, "0374920E6E00800007CC9420")
         self.assertEqual(back.identity.usb_serial, "0B41262E6E00")   # the unit's Windows serial
 
+    def test_identity_flags_round_trip(self):
+        """stage-320: the flags byte after the revision; bit 0 = safe CDC installer."""
+        ident = proto.Identity(self.UID, 5, "guest-coldtrace", "0a1af35-dirty", proto.ID_FLAG_SAFE_INSTALLER)
+        p = proto.encode_description(sample_description(identity=ident))
+        self.assertEqual(len(p), 239 + 3 + 12 + 2 + 16 + 14 + 1)    # what the firmware sends now
+        back = proto.parse_description(p).identity
+        self.assertEqual(back, ident)
+        self.assertTrue(back.safe_installer)
+        self.assertEqual(proto.ID_FLAG_SAFE_INSTALLER, 0x01)
+        no_byte = proto.parse_description(proto.encode_description(
+            sample_description(identity=proto.Identity(self.UID, 4, "guest-coldtrace", "a97a9ae")))).identity
+        self.assertIsNone(no_byte.flags)                             # stage-315 firmware: no flags byte
+        self.assertFalse(no_byte.safe_installer)
+
+    def test_flag_value_matches_the_firmware(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                               "firmware", "src", "drivers", "esp_comm.h"), encoding="utf-8") as f:
+            h = f.read()
+        m = re.search(r"#define ESP_DESC_ID_FLAG_SAFE_INSTALLER\s+0x([0-9A-Fa-f]+)u", h)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1), 16), proto.ID_FLAG_SAFE_INSTALLER)
+
     def test_old_description_is_api_level_0(self):
         d = proto.parse_description(proto.encode_description(sample_description()))
         self.assertIsNone(d.identity)
@@ -455,16 +478,19 @@ class TestDescription(unittest.TestCase):
 
     def test_identity_texts_cut_and_empty(self):
         ident = proto.Identity(self.UID, 7, "t" * 40, "")
+        self.assertIsNone(ident.flags)
+        self.assertFalse(ident.safe_installer)
         back = proto.parse_description(proto.encode_description(sample_description(identity=ident)))
         self.assertEqual(back.identity.target, "t" * 31)
         self.assertEqual(back.identity.git_rev, "")
         self.assertEqual(back.api_level, 7)
 
     def test_identity_appended_field_ignored_and_malformed_refused(self):
-        sec = self.UID + struct.pack("<H", 2) + b"\x01x\x02ab" + b"\x99\x99"   # a later field
+        sec = self.UID + struct.pack("<H", 2) + b"\x01x\x02ab" + b"\x98\x99"   # flags, a later field
         p = bytes([1]) + struct.pack("<BH", 7, len(sec)) + sec
         i = proto.parse_description(p).identity
-        self.assertEqual((i.api_level, i.target, i.git_rev), (2, "x", "ab"))
+        self.assertEqual((i.api_level, i.target, i.git_rev, i.flags), (2, "x", "ab", 0x98))
+        self.assertFalse(i.safe_installer)                               # bit 0 clear
         for bad in (self.UID, self.UID + b"\x01\x00", self.UID + b"\x01\x00\x05ab",
                     self.UID + b"\x01\x00\x01x"):                     # short, no target, cut, no rev
             with self.assertRaises(proto.ProtocolError, msg=bad.hex()):

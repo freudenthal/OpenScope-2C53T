@@ -1,7 +1,18 @@
 """Firmware update through the factory IAP drive (stage-200, paths A and C;
-stage-205: old images, first install from stock, return to stock).
+stage-205: old images, first install from stock, return to stock) or over
+the USB port with no key presses (stage-320, path D).
 
 Start states and paths:
+  * The unit runs OpenScope with a CDC port, and the running image says in
+    DESCRIPTION section 7 (flags bit 0) that its RAM installer is safe
+    (path D, run_update(path="auto"|"cdc")):
+        check (path choice) -> backup -> stage (`fwload` into W25Q slot B,
+        or slot A when the unit refuses B) -> apply (`fwapply`) -> wait for
+        the port to go and come back -> verify (identity, cal block,
+        install breadcrumb `completed`) -> log
+    The installer that runs is the one in the RUNNING image (issue #42), so
+    the flag of the running image decides, not the new image. path="iap"
+    always uses path A; "cdc" refuses when the flag is not set.
   * The unit runs OpenScope with a CDC port (path A). probe_firmware() tells
     "binary" (binary protocol) or "shell_only" (an old image, e.g. release
     v0.4.1: the ASCII shell only). Both:
@@ -59,8 +70,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from . import __version__, calbackup as cb, firmware as fw, iapdrive, proto
-from .device import Cancelled, Device, DeviceError, Nak, Timeout
+from . import __version__, calbackup as cb, firmware as fw, fwload, iapdrive, proto
+from .device import Cancelled, Device, DeviceError, Nak, Timeout, _WriteFailed
 from .link import AT32_VCP, NoDevice
 
 MIN_BATTERY_PCT = 30               # ASSUMPTION: enough for a 15 s copy on battery
@@ -69,10 +80,17 @@ FIRST_INSTALL_ACK = "INSTALL"
 MODEL = "2C53T"
 STEPS = ("check", "backup", "enter", "drive", "copy", "wait", "verify", "log")     # path A
 PATH_STEPS = {"A": STEPS,
+              "D": ("check", "backup", "stage", "apply", "wait", "verify", "log"),
               "C": ("check", "drive", "backup", "copy", "wait", "verify", "log"),
               "F": ("check", "enter", "drive", "copy", "wait", "backup", "restart", "verify", "log"),
               "S": ("check", "backup", "enter", "drive", "copy", "wait", "confirm", "log")}
 LOG_PREFIX = "update_"
+PATH_AUTO, PATH_CDC, PATH_IAP = "auto", "cdc", "iap"        # run_update(path=...)
+PATHS = (PATH_AUTO, PATH_CDC, PATH_IAP)
+CDC_TEXT = ("Update over USB: keep the USB cable connected and do not press a key. The unit "
+            "installs the image and restarts by itself (about 15 s with a dark or frozen screen). "
+            "If it does not come back: hold MENU, press the pinhole reset, keep MENU held 3-5 s, "
+            "then run the update again with --path iap.")
 BINARY, SHELL_ONLY, NONE = "binary", "shell_only", "none"
 ENTER_TEXT = ("Put the unit in upgrade mode: keep USB connected, hold MENU and tap Power, keep MENU "
               "held until the upgrade screen shows. If it does not show: hold MENU, press the "
@@ -122,7 +140,7 @@ class Event:
 @dataclass
 class UpdateResult:
     ok: bool
-    path: str                                   # "A", "C", "F" (first install) or "S" (stock)
+    path: str                                   # "A", "C", "D" (USB), "F" (first install), "S" (stock)
     log: Optional[Path] = None
     before_backup: Optional[Path] = None
     after_backup: Optional[Path] = None
@@ -131,6 +149,7 @@ class UpdateResult:
     seconds: float = 0.0
     user_wait_seconds: float = 0.0
     probe: Optional[str] = None                 # BINARY or SHELL_ONLY (paths A, S)
+    slot: Optional[str] = None                  # path D: the W25Q slot staged ("a" or "b")
 
 
 @dataclass
@@ -462,7 +481,7 @@ class _Run:
 
     # verify -------------------------------------------------------------
     def verify(self, port: str, uid_hex: Optional[str], before: Optional[Path],
-               root: Path) -> Tuple[List[str], Optional[Path], List[str]]:
+               root: Path, image_text: bool = False) -> Tuple[List[str], Optional[Path], List[str]]:
         problems: List[str] = []
         dev = self.h.open_backup(port)
         try:
@@ -472,6 +491,11 @@ class _Run:
                 ident = _identity_or_none(dev)
                 if self.manifest:
                     problems += fw.check_running(self.manifest, st.fw_version, ident)
+                elif image_text:
+                    # path D with no manifest: the STATUS text that is in the image bytes
+                    want = fw.read_build_info(self.data).fw_version
+                    if want and st.fw_version != want:
+                        problems.append(f"firmware text {st.fw_version!r} is not the image's {want!r}")
                 self.info(f"firmware {st.fw_version!r}" + (f", {ident.target} at {ident.git_rev}, "
                           f"API level {ident.api_level}" if ident else ", no identity"))
                 if uid_hex and ident and ident.uid_hex != uid_hex:
@@ -561,13 +585,20 @@ def run_update(data: bytes, manifest: Optional[fw.Manifest], image_name: str, *,
                port: Optional[str] = None, drive: Optional[str] = None,
                backup_root: Optional[Path] = None, allow_unlisted: bool = False,
                no_backup_ack: Optional[str] = None,
+               path: str = PATH_AUTO,
+               slots: Sequence[str] = fwload.DEFAULT_SLOTS,
                report: Optional[Callable[[Event], None]] = None,
                cancel: Optional[Callable[[], bool]] = None,
                hooks: Optional[Hooks] = None) -> UpdateResult:
-    """Run one update (paths A and C). Returns UpdateResult (ok False = the
-    copy was made but verify found differences). Raises Refused (nothing
-    written), Cancelled (nothing written), UpdateError (see .copied), or
-    DeviceError/NoDevice before the copy."""
+    """Run one update (paths A, C and D). path: "auto" (D when the running
+    image is a safe installer, else A; C when no port), "cdc" (D or a
+    refusal) or "iap" (A, or C when no port). Returns UpdateResult (ok
+    False = the image went in but verify found differences). Raises Refused
+    (nothing written), Cancelled (nothing written), UpdateError (see
+    .copied: for path D, `fwapply` was sent), or DeviceError/NoDevice before
+    the copy."""
+    if path not in PATHS:
+        raise ValueError(f"path {path!r}: must be one of {', '.join(PATHS)}")
     h = _fill(hooks)
     root = Path(backup_root) if backup_root is not None else cb.default_root()
     run = _Run(data, manifest, image_name, h, report, cancel)
@@ -579,9 +610,157 @@ def run_update(data: bytes, manifest: Optional[fw.Manifest], image_name: str, *,
     iapdrive.check_name(image_name)
     run.record["image_checks"] = "passed" + (" (no manifest, --allow-unlisted)" if manifest is None else "")
     ports = _one_port(run, port)
-    if ports:
-        return _path_a(run, ports[0], drive, root)
-    return _path_c(run, drive, root, no_backup_ack)
+    if not ports:
+        if path == PATH_CDC:
+            raise NoDevice("the update over USB (--path cdc) needs the unit to run OpenScope with "
+                           "USB connected; for a unit in upgrade mode use --path iap")
+        return _path_c(run, drive, root, no_backup_ack)
+    chosen = _choose_path(run, ports[0], path)
+    if chosen == "D":
+        return _path_d(run, ports[0], root, slots)
+    return _path_a(run, ports[0], drive, root)
+
+
+def _choose_path(run: _Run, port_serial, asked: str) -> str:
+    """"D" or "A" for a unit with a port. Read only: the STATUS of the open
+    and one GET_DESCRIPTION."""
+    why = "--path iap"
+    chosen = "A"
+    if asked != PATH_IAP:
+        dev = run.h.open_backup(port_serial[0])
+        try:
+            kind = firmware_kind(dev)
+            ident = _identity_or_none(dev) if kind == BINARY else None
+        finally:
+            dev.close()
+        if ident is not None and ident.safe_installer:
+            chosen, why = "D", (f"the running image ({ident.target} at {ident.git_rev}, API level "
+                                f"{ident.api_level}) has a safe installer (section 7 flags bit 0)")
+        else:
+            why = ("the running image answers on the shell only" if kind != BINARY else
+                   "the running image reports no identity (firmware before stage-190)" if ident is None
+                   else f"the running image ({ident.target} at {ident.git_rev}) does not say that its "
+                        "installer is safe (section 7 flags bit 0 clear or no flags byte)")
+            if asked == PATH_CDC:
+                run.record["path_choice"] = {"asked": asked, "chosen": None, "why": why}
+                run.refuse(f"no update over USB: {why}. Its installer may not be safe to run "
+                           "(issue #42); use --path iap (the IAP drive)")
+    run.record["path_choice"] = {"asked": asked, "chosen": chosen, "why": why}
+    run.info(("update over USB, no key presses: " if chosen == "D" else "update through the IAP drive: ")
+             + why)
+    return chosen
+
+
+def _path_d(run: _Run, port_serial, root: Path, slots: Sequence[str]) -> UpdateResult:
+    h = run.h
+    run.record["path"] = "D"
+    run.step("backup", "backing up the calibration of this unit")
+    run.stop_point()
+    holder = {"folder": None}
+
+    def body():
+        folder, unit = run.backup_now(port_serial, root)
+        holder["folder"] = folder
+        run.step("stage", "sending the image to the unit (it is not installed yet)")
+        dev = h.open_device(port_serial[0])
+        try:
+            st, slot = _stage_any(run, dev, slots)
+            run.stop_point()
+            run.step("apply", "installing (the unit restarts by itself)")
+            run.report(Event("wait", "apply", CDC_TEXT))
+            run.copied = True               # from here on the run is not cancellable
+            t_apply = h.clock()
+            try:
+                text = fwload.apply(dev)
+            except fwload.LoadError as e:
+                run.copied = False          # the unit refused: nothing installed
+                run.fail(f"{e}: {e.text.strip()}")
+            except _WriteFailed:
+                run.copied = False          # nothing reached the unit
+                run.fail("fwapply could not be sent (the port failed); nothing was installed")
+            except (OSError, DeviceError) as e:
+                text = f"(port lost while the reply was read: {e})"
+            run.info("fwapply sent; the unit says: " + " ".join(text.split())[:200])
+        finally:
+            dev.close()
+        run.step("wait", "waiting for the unit to install and restart")
+        port = _wait_install(run, port_serial, unit["serial"], t_apply)
+        run.step("verify", "checking the firmware, the install record and the calibration")
+        problems, after, lines = run.verify(port, unit["uid"], folder, root, image_text=True)
+        problems += _check_breadcrumb(run, port)
+        return folder, (problems, after, lines)
+
+    folder, (problems, after, lines) = run.guarded(lambda: holder["folder"], body)
+    return _finish(run, folder, after, problems, lines, "D")
+
+
+def _stage_any(run: _Run, dev: Device, slots: Sequence[str]):
+    """Stage into the first slot that the unit accepts. A refused slot was
+    not erased (stage-167); the next one is tried."""
+    refused = []
+    for slot in slots:
+        t = run.h.clock()
+        try:
+            st = fwload.stage(dev, run.data, slot,
+                              progress=lambda d, n: run.report(Event(
+                                  "progress", "stage", f"staging slot {slot}", d, n)),
+                              cancel=run.cancel)
+        except fwload.SlotRefused as e:
+            run.info(f"slot {slot} refused, nothing erased: {e.text.strip()}")
+            refused.append(e.text.strip())
+            continue
+        except fwload.LoadError as e:
+            run.fail(f"staging into slot {slot} failed: {e} (nothing installed; the slot holds a "
+                     "partial staging that the next update may erase)")
+        secs = run.h.clock() - t
+        run.record["slot"] = slot
+        run.record["stage"] = {"slot": slot, "seconds": round(secs, 1), "bytes": st.expected,
+                               "crc32": f"{st.crc:08X}"}
+        run.info(f"staged {st.expected:,} B into slot {slot} (W25Q 0x{fwload.SLOT_ADDR[slot]:06X}) "
+                 f"in {secs:.1f} s, CRC {st.crc:08X} checked by the unit")
+        return st, slot
+    run.record["slots_refused"] = refused
+    run.refuse("no W25Q slot is free for the image (" + "; ".join(refused) + "). Nothing was "
+               "erased. Use --path iap (the IAP drive)")
+
+
+def _wait_install(run: _Run, port_serial, serial: Optional[str], t_apply: float) -> str:
+    """After `fwapply`: the port must go (the unit resets after the install)
+    and come back."""
+    h = run.h
+    port = port_serial[0]
+    while any(p == port or _same_serial(s, serial) for p, s in h.ports()):
+        if h.clock() - t_apply > h.gone_timeout:
+            raise UpdateError(
+                f"the port did not go within {h.gone_timeout:.0f} s of fwapply: the install did not "
+                "end with a reset. Look at the unit; if it is frozen, hold MENU, press the pinhole "
+                "reset, keep MENU held 3-5 s, and install the last good image with --path iap",
+                "wait", copied=True)
+        h.sleep(h.poll)
+    run.info(f"port gone {h.clock() - t_apply:.1f} s after fwapply")
+    got = run.wait_for_port(serial, t_apply, h.port_timeout, "fwapply")
+    if got is None:
+        raise UpdateError(
+            f"no OpenScope port within {h.port_timeout:.0f} s of fwapply. If the unit does not "
+            "start: hold MENU, press the pinhole reset, keep MENU held 3-5 s (upgrade mode), and "
+            "install the last good image with --path iap", "wait", copied=True)
+    return got[0]
+
+
+def _check_breadcrumb(run: _Run, port: str) -> List[str]:
+    """`fwstat` after the restart: the install record must say completed."""
+    dev = run.h.open_backup(port)
+    try:
+        st = fwload.fwstat(dev)
+    except (DeviceError, fwload.LoadError) as e:
+        return [f"fwstat after the install failed: {e}"]
+    finally:
+        dev.close()
+    run.record["breadcrumb"] = st.last_install
+    run.info(f"install record: {st.last_install or 'none'}")
+    if not st.install_completed:
+        return [f"the install record is not 'completed': {st.last_install or 'no record'}"]
+    return []
 
 
 def _path_a(run: _Run, port_serial, drive, root: Path) -> UpdateResult:
@@ -856,6 +1035,6 @@ def _finish(run: _Run, log_folder, after, problems, lines, path) -> UpdateResult
                        before_backup=Path(run.record["before_backup"]) if run.record.get("before_backup") else None,
                        after_backup=after, problems=problems, compare_lines=lines,
                        seconds=round(total, 1), user_wait_seconds=round(run.user_wait, 1),
-                       probe=run.record.get("probe"))
+                       probe=run.record.get("probe"), slot=run.record.get("slot"))
     run.report(Event("done", "log", "update complete" if res.ok else "update finished with problems"))
     return res

@@ -86,13 +86,31 @@ From Python: `openscope.calbackup` (`open_for_backup`, `make_backup`, `verify_ba
 length)` reads up to 4096 raw bytes of the W25Q. Library version 0.4.0 adds these.
 
 ## Update the firmware (`openscope update`)
-The tool installs a guest image through the factory IAP drive (upgrade mode). It makes a
-calibration backup first and does not copy without a verified backup of this unit.
+The tool installs a guest image over the USB port with no key presses (path D, stage-320) when
+the running image allows it, else through the factory IAP drive (upgrade mode). It makes a
+calibration backup first and does not install without a verified backup of this unit.
+
+**Over USB (`--path auto`, the default, or `--path cdc`).** The installer that runs is the one
+in the image that the unit runs now, not the one in the new image (issue #42: the v0.4.0 release
+has an installer that hangs). So the tool uses this path only when the running image says in
+DESCRIPTION section 7 (flags bit 0, API level 5) that its installer is safe: every guest build
+from stage-320 on says it, and the strict gate checks that installer
+(`scripts/test_ramfunc_isolated.py`). The steps: **check** (as below, and the path choice),
+**backup** (as below), **stage** (`fwload`: the image goes to W25Q slot B at `0xE00000`; when the
+unit refuses slot B, slot A at `0xD00000`. The unit refuses a slot that holds bytes that are not
+its own, and then erases nothing. The unit checks the CRC of the slot), **apply** (`fwapply`:
+the unit installs from RAM and restarts; keep USB connected and do not press a key), **wait**
+(the port goes and comes back within 60 s), **verify** (as below, and `fwstat` must say that the
+last install `completed`), **log**. `--path cdc` refuses when the running image does not have
+the flag; `--path iap` always uses the IAP drive. If the unit does not come back: hold MENU,
+press the pinhole reset, keep MENU held 3–5 s, and install the last good image with
+`--path iap`. The staged image stays in its slot.
 
 ```bash
 python3 -m openscope manifest guest-coldtrace-abc1234.bin --target guest-coldtrace --source <repo>
 python3 -m openscope update --manifest guest-coldtrace-abc1234.bin.manifest.json
 python3 -m openscope update --image guest-coldtrace-abc1234.bin   # reads <image>.manifest.json
+python3 -m openscope update --image FILE --path iap               # always the IAP drive
 python3 -m openscope update check --manifest FILE                # does the unit run this build?
 ```
 
@@ -136,6 +154,7 @@ unless you give `--no-backup-ack "I HAVE NO BACKUP"`.
 
 | The unit runs | Command | Backup |
 |---|---|---|
+| OpenScope from stage-320 on (section 7 flags bit 0) | `openscope update --manifest FILE` (over USB, no key presses) | before `fwload`, over the shell; unit ID from section 7 |
 | OpenScope with the binary protocol | `openscope update --manifest FILE` | before the copy, over the shell; unit ID from section 7 |
 | An old OpenScope image with the shell only (v0.4.1) | the same command | before the copy, over the shell; unit ID from `mem read`, checked against the USB serial |
 | The stock FNIRSI firmware (first install) | `openscope update --first-install --manifest FILE` | right after the first OpenScope boot, before any key press |
@@ -169,7 +188,8 @@ Exit codes: 0 updated and verified; 1 no unit found; 2 refused (nothing written)
 verify found differences. From Python: `openscope.update.run_update()`, `run_first_install()`,
 `run_stock_install()`, `probe_firmware()`, `openscope.firmware` (`Manifest`, `make_manifest`,
 `check_image`, `check_running`, `check_running_shell`, `check_stock_image`) and `openscope.iapdrive`
-(`find_iap_drive`, `copy_image`). Library version 0.5.0 adds these; 0.6.0 adds the stage-205 paths; 0.6.1 reports a port lost during a backup as a backup error (G-410); 0.7.0 adds `waveform(newer_than=)` (stage-315). The drive search works on
+(`find_iap_drive`, `copy_image`). Library version 0.5.0 adds these; 0.6.0 adds the stage-205 paths; 0.6.1 reports a port lost during a backup as a backup error (G-410); 0.7.0 adds `waveform(newer_than=)` (stage-315); 0.8.0 adds the update over USB
+(`run_update(path=)`, `openscope.fwload`, `Identity.flags` / `safe_installer`, stage-320). The drive search works on
 Windows only.
 
 ## GUI (`openscope-gui`)

@@ -673,8 +673,23 @@ class TestFlow(unittest.TestCase):
         src = Path(up.__file__).read_text() + Path(iapdrive.__file__).read_text() \
             + Path(fw.__file__).read_text()
         self.assertNotIn(".shell(", src)            # only calbackup's guarded reads touch the shell
-        for word in ("cal restore", "mem write", "cal backup", "fwapply", "fwload", "reboot bootloader"):
+        self.assertNotIn("._write(", src)           # stage-320: path D writes through fwload.py only
+        for word in ("cal restore", "mem write", "cal backup", "fwswap", "reboot bootloader"):
             self.assertNotIn(word, src, word)
+
+    def test_fwload_sends_only_its_three_commands(self):
+        """stage-320: fwload.py writes `fwload <size> <crc> <slot>`, the image
+        bytes and `fwapply`, and reads `fwstat`; nothing else (I-40)."""
+        from openscope import fwload
+        src = Path(fwload.__file__).read_text()
+        writes = [line.strip() for line in src.splitlines() if "._write(" in line]
+        self.assertEqual(writes, ['dev._write(f"fwload {len(data)} {crc:08X} {slot}\\r".encode("ascii"))',
+                                  "dev._write(data[off:off + CHUNK])",
+                                  'dev._write(b"fwapply\\r")'])
+        self.assertEqual([line.strip() for line in src.splitlines() if ".shell(" in line],
+                         ['return parse_fwstat(dev.shell("fwstat"))'])
+        for word in ("cal restore", "mem write", "fwswap", "reboot", "flash w"):
+            self.assertNotIn(word, src.split('"""', 2)[2], word)       # outside the module docstring
 
 
 if __name__ == "__main__":

@@ -62,7 +62,12 @@ def identity_lines(ident: Optional[proto.Identity]) -> List[str]:
     return [f"unit ID   {ident.uid_hex[:8]} {ident.uid_hex[8:16]} {ident.uid_hex[16:]}"
             f" (USB serial {ident.usb_serial})",
             f"build     {ident.target} at git {ident.git_rev}",
-            f"API level {ident.api_level}"]
+            f"API level {ident.api_level}",
+            "installer " + ("safe for an update over USB (section 7 flags bit 0)"
+                            if ident.safe_installer else
+                            "update through the IAP drive only" + (
+                                "" if ident.flags is not None else " (no flags byte: firmware "
+                                                                    "before stage-320)"))]
 
 
 def _press(dev: Device, a) -> int:
@@ -650,6 +655,12 @@ def _update_event(e) -> None:
         print(f"\n>>> {e.text}\n", flush=True)
     elif e.kind == "progress" and e.step == "copy":
         print(f"          {e.text}", flush=True)
+    elif e.kind == "progress" and e.step == "stage" and e.total:
+        tenth = 10 * e.done // e.total          # one line per 10 %
+        if e.done in (0, e.total) or tenth != getattr(_update_event, "_tenth", None):
+            _update_event._tenth = tenth
+            print(f"          {e.text}: {e.done:,} of {e.total:,} B ({100 * e.done // e.total} %)",
+                  flush=True)
 
 
 def _update(a) -> int:
@@ -683,7 +694,7 @@ def _update(a) -> int:
             data, m, name = _load_update_files(a)
             r = up.run_update(data, m, name, port=a.port, drive=a.drive, backup_root=a.backup_root,
                               allow_unlisted=a.allow_unlisted, no_backup_ack=a.no_backup_ack,
-                              report=_update_event)
+                              path=a.path, report=_update_event)
     except up.Refused as e:
         print(f"refused: {e} (nothing was written to the unit)", file=sys.stderr)
         if e.log:
@@ -709,7 +720,10 @@ def _update(a) -> int:
     print(f"backup    before {r.before_backup or 'none'}, after {r.after_backup or 'none'}")
     print(f"log       {r.log}")
     print(f"time      {r.seconds:.0f} s ({r.seconds - r.user_wait_seconds:.0f} s without user waits)")
+    if r.slot:
+        print(f"slot      W25Q slot {r.slot} (kept: the unit can install it again with no transfer)")
     done = {"S": "stock image installed, the user confirmed the stock screen",
+            "D": "updated over USB and verified (install record completed, cal block equal)",
             "F": "first install done: backup made before any key press, verified after a restart"}
     print("result    " + (done.get(r.path, "updated and verified") if r.ok
                           else "the image was copied, but verify found differences"))
@@ -811,14 +825,19 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("dir", metavar="DIR")
     c.add_argument("dir2", metavar="DIR2", nargs="?")
     c.add_argument("--live", action="store_true", help="compare with the unit that is connected")
-    p = sub.add_parser("update", help="install a firmware image through the factory IAP drive "
-                                      "(backup first, then the user enters upgrade mode); "
+    p = sub.add_parser("update", help="install a firmware image: over USB with no key presses when "
+                                      "the running image allows it, else through the factory IAP "
+                                      "drive (backup first, then the user enters upgrade mode); "
                                       "--first-install from stock, --stock-image back to stock; "
                                       "also: update check --manifest FILE")
     p.add_argument("--manifest", metavar="FILE", help="image manifest (<image>.manifest.json)")
     p.add_argument("--image", metavar="FILE", help="image file (its manifest is read from "
                                                    "<image>.manifest.json when it exists)")
     p.add_argument("--drive", metavar="X:", help="the IAP drive (default: find it)")
+    p.add_argument("--path", choices=("auto", "cdc", "iap"), default="auto",
+                   help="auto (default): over USB (fwload + fwapply, no key presses) when the running "
+                        "image says that its installer is safe, else the IAP drive; cdc: over USB or "
+                        "refuse; iap: the IAP drive")
     p.add_argument("--allow-unlisted", action="store_true",
                    help="accept an image with no manifest (the other checks still apply)")
     p.add_argument("--backup-root", metavar="DIR",

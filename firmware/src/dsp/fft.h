@@ -70,8 +70,9 @@ typedef struct {
 } fft_result_t;
 
 /* Initialize FFT engine. Claims shared memory pool and precomputes
- * window coefficients and twiddle factors. */
-void fft_init(const fft_config_t *cfg);
+ * window coefficients and twiddle factors. Returns false (engine stays off)
+ * when another owner holds the pool. Display task only (stage-295). */
+bool fft_init(const fft_config_t *cfg);
 
 /* Deinitialize FFT engine. Releases shared memory pool. */
 void fft_deinit(void);
@@ -97,7 +98,8 @@ const fft_config_t *fft_get_config(void);
  * demo signal sets it to the rate it was synthesised at. */
 void fft_set_sample_rate(float sample_rate_hz);
 
-/* Change window type (recomputes coefficients). */
+/* Change window type. The coefficients are recomputed by the next
+ * fft_process() (the display task), so a key-task call never writes the pool. */
 void fft_set_window(fft_window_t window);
 
 /* Cycle to next window type. Returns new window type. */

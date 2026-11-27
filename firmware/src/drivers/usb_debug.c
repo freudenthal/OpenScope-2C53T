@@ -52,6 +52,7 @@
 #include "meter_autoselect.h"
 #include "meter_data.h"
 #include "ui.h"
+#include "shared_mem.h"
 #include "../ui/scope_state.h"
 #include "../util/settings_store.h"
 #include "../ui/scope_cal.h"
@@ -6107,6 +6108,21 @@ static void cmd_ui_dump(void)
                      ui_scope_draw_us, ui_scope_max_draw_us,
                      ui_loop_count, ui_loop_period_us, ui_loop_max_period_us,
                      ui_draw_period_us, ui_settings_draws, ui_settings_skipped);
+    /* stage-295: view, pool owner (shmem_owner_t: 0 free, 1 FFT, 2 persistence),
+     * the record snapshot (takes / copies redone / still torn after 3). */
+    usb_debug_printf("scope_pool view=%u persist=%u owner=%u transitions=%lu refused=%lu "
+                     "bad_release=%lu sync_refused=%lu evictions=%lu snap_takes=%lu "
+                     "snap_retries=%lu snap_torn=%lu\r\n",
+#ifdef FEATURE_FFT
+                     (unsigned)scope_view,
+#else
+                     0u,
+#endif
+                     persist_enabled ? 1u : 0u,
+                     (unsigned)shared_mem_owner(), shared_mem_transition_count(),
+                     shared_mem_refused_count(), shared_mem_bad_release_count(),
+                     ui_pool_refused, ui_pool_evictions,
+                     ui_snap_takes, ui_snap_retries, ui_snap_torn);
 }
 
 static void cmd_meter_wave(void)

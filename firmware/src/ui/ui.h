@@ -68,8 +68,8 @@ typedef enum {
     BTN_POWER,
 } button_id_t;
 
-#ifdef FEATURE_FFT
-/* Oscilloscope sub-view (time domain vs FFT) */
+/* Oscilloscope sub-view (time domain vs FFT). Declared in every build:
+ * scope_frame_begin() returns it (only TIME without FEATURE_FFT). */
 typedef enum {
     SCOPE_VIEW_TIME = 0,
     SCOPE_VIEW_FFT,
@@ -78,7 +78,6 @@ typedef enum {
     SCOPE_VIEW_XY,          /* Lissajous: CH1 -> X, CH2 -> Y */
     SCOPE_VIEW_COUNT
 } scope_view_t;
-#endif
 
 /* ═══════════════════════════════════════════════════════════════════
  * Extern globals (defined in main.c, used by UI modules)
@@ -197,6 +196,14 @@ void draw_scope_live_frame(void);  /* flicker-free trace-band update; falls
                                       cursors (see main.c scope branch) */
 void scope_show_popup(const char *text);
 bool scope_popup_active(void);
+
+/* Display task, at the start of every scope draw pass (stage-295): claims or
+ * frees the shared pool for the current view (the key task only sets
+ * scope_view / persist_enabled) and copies both live buffers once under the
+ * frame generation check, so every renderer in the pass draws one record. */
+scope_view_t scope_frame_begin(void);   /* returns the view it synced for */
+extern volatile uint32_t ui_snap_takes, ui_snap_retries, ui_snap_torn;
+extern volatile uint32_t ui_pool_refused, ui_pool_evictions;
 /* Popups raised outside the scope (softkey UI P0). The display task calls
  * this every loop in non-scope modes: 0 = nothing to do, 1 = drew the box,
  * 2 = it just expired -- repaint the screen underneath. */
@@ -214,7 +221,13 @@ uint16_t scope_ui_soft_trigger_offset(const volatile uint8_t *src_buf);
  * it is up and the band restores itself once the countdown ends. Only the
  * incremental path needs this; the full path's draw_popup() does both jobs. */
 void scope_popup_overlay_tick(void);
+/* Full-redraw views other than time (FFT, split, waterfall, X-Y): paint the
+ * popup box after the view, every pass until it expires (stage-295). */
+void scope_popup_paint(void);
 #ifdef FEATURE_FFT
+/* AUTO in a spectrum view: the display task auto-configures the zoom from
+ * the samples of its next spectrum draw (stage-295; key task safe). */
+void scope_fft_auto_request(void);
 void draw_fft_screen(void);
 void draw_split_screen(uint32_t frame);
 void draw_waterfall_screen(void);

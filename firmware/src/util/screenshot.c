@@ -57,6 +57,10 @@ void screenshot_init(void)
         return;
     }
     shadow_fb = shared_mem_acquire(SHMEM_OWNER_SCREENSHOT);
+    if (!shadow_fb) {                /* held by another owner (stage-295) */
+        initialized = false;
+        return;
+    }
     memset(shadow_fb, 0, SCREENSHOT_SIZE);
     initialized = true;
 }

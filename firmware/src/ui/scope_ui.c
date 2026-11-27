@@ -24,7 +24,7 @@
 #include "math_channel.h"
 #include "persistence.h"
 #include "fpga.h"
-#include "FreeRTOS.h"   /* pvPortMalloc — the X-Y snapshot buffers */
+#include "FreeRTOS.h"   /* TickType_t for task.h */
 #include "task.h"       /* xTaskGetTickCount — the out-of-scope popup overlay */
 #include "scope_trigger.h"
 #include "trig_edge.h"
@@ -37,6 +37,144 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+
+/* ═══════════════════════════════════════════════════════════════════
+ * Frame start: pool owner sync and the record snapshot (stage-295)
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * scope_frame_begin() runs on the display task at the start of every scope
+ * draw pass (main.c scope_render, the initial draw), before any renderer.
+ *
+ * Pool owner (S-4). The shared pool is claimed and freed HERE only. The key
+ * task sets scope_view and persist_enabled and nothing else; it used to call
+ * fft_init()/fft_deinit()/persist_init() itself while this task could be
+ * inside fft_process(), and X-Y took the pool for persistence under a live
+ * FFT. Wanted owner per view: spectrum views (FFT, split, waterfall) -> FFT;
+ * X-Y (phosphor trail) and the time view with persistence on -> persistence;
+ * else free. A spectrum view with persistence on turns persistence off with
+ * a popup (Open question 2 default: the view the user just picked wins).
+ *
+ * Snapshot (D-3). One copy of both live buffers per pass under the frame
+ * generation check (odd = commit in progress; 3 tries, as the measurement
+ * path), so every renderer in the pass draws one record: a commit can no
+ * longer land between the left and right half of the trace, or between the
+ * trigger offset and the trace it shifts. After 3 torn tries the last copy
+ * is used (the old behaviour) and counted. */
+static uint8_t g_snap[2][FPGA_ADC_BUF_SIZE] __attribute__((aligned(4)));
+static bool    g_snap_ok[2];
+static uint32_t g_snap_gen;          /* frame generation of the copied record */
+volatile uint32_t ui_snap_takes;     /* snapshots taken (data ready) */
+volatile uint32_t ui_snap_retries;   /* copies redone: a commit landed in one */
+volatile uint32_t ui_snap_torn;      /* snapshots still torn after 3 tries */
+volatile uint32_t ui_pool_refused;   /* pool claims refused by scope_pool_sync */
+volatile uint32_t ui_pool_evictions; /* persistence turned off for a spectrum view */
+
+static void scope_snapshot_take(void)
+{
+    const volatile uint8_t *src[2] = { fpga_get_ch1_buf(), fpga_get_ch2_buf() };
+    const bool ready = fpga_data_ready();
+    g_snap_ok[0] = ready && src[0] != NULL;
+    g_snap_ok[1] = ready && src[1] != NULL;
+    if (!g_snap_ok[0] && !g_snap_ok[1])
+        return;
+    ui_snap_takes++;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        const uint32_t g0 = fpga_acq_frame_generation();
+        for (int c = 0; c < 2; c++)
+            if (g_snap_ok[c])
+                memcpy(g_snap[c], (const void *)src[c], FPGA_ADC_BUF_SIZE);
+        g_snap_gen = g0;
+        if ((g0 & 1u) == 0u && fpga_acq_frame_generation() == g0)
+            return;
+        if (attempt < 2)
+            ui_snap_retries++;
+    }
+    ui_snap_torn++;
+}
+
+/* The pass's record (NULL: no data for that channel). Display task only. */
+static inline const volatile uint8_t *snap_ch1(void) { return g_snap_ok[0] ? g_snap[0] : NULL; }
+static inline const volatile uint8_t *snap_ch2(void) { return g_snap_ok[1] ? g_snap[1] : NULL; }
+
+#ifdef FEATURE_FFT
+static volatile bool g_fft_auto_req;
+
+void scope_fft_auto_request(void)
+{
+    g_fft_auto_req = true;
+}
+
+static bool view_is_spectrum(scope_view_t v)
+{
+    return v == SCOPE_VIEW_FFT || v == SCOPE_VIEW_SPLIT || v == SCOPE_VIEW_WATERFALL;
+}
+
+static void scope_fft_start(void)
+{
+    fft_config_t c;
+    c.window         = FFT_WINDOW_HANNING;
+    c.sample_rate_hz = 44100.0f;
+    c.ref_level_db   = 0.0f;
+    c.db_range       = 80.0f;
+    c.peak_count     = 4;
+    c.avg_count      = 0;
+    c.max_hold       = false;
+    c.zoom_start_bin = 1;
+    c.zoom_end_bin   = FFT_BINS - 1;
+    if (!fft_init(&c))
+        ui_pool_refused++;
+}
+#endif
+
+static scope_view_t scope_pool_sync(void)
+{
+    static scope_view_t synced_view = SCOPE_VIEW_TIME;
+#ifdef FEATURE_FFT
+    const scope_view_t v = scope_view;          /* one read: the key task writes it */
+    const bool want_fft = view_is_spectrum(v);
+    if (want_fft && persist_enabled) {
+        persist_enabled = false;
+        ui_pool_evictions++;
+        scope_show_popup("PERSIST OFF");
+    }
+#else
+    const scope_view_t v = SCOPE_VIEW_TIME;     /* no view key without FFT */
+    const bool want_fft = false;
+#endif
+    const bool want_persist = !want_fft &&
+        (v == SCOPE_VIEW_XY || (v == SCOPE_VIEW_TIME && persist_enabled));
+
+    /* Free first, then claim: a claim is refused while another owner holds. */
+#ifdef FEATURE_FFT
+    if (!want_fft && fft_is_initialized())
+        fft_deinit();
+#endif
+    if (!want_persist && persist_is_initialized())
+        persist_deinit();
+#ifdef FEATURE_FFT
+    if (want_fft && !fft_is_initialized())
+        scope_fft_start();
+#endif
+    if (want_persist) {
+        const bool fresh = !persist_is_initialized();
+        if (fresh && !persist_init()) {
+            ui_pool_refused++;
+        } else if (fresh || v != synced_view) {
+            /* X-Y: short phosphor tail; time view: the settings' medium. */
+            persist_clear();
+            persist_set_mode(v == SCOPE_VIEW_XY ? PERSIST_LOW : PERSIST_MEDIUM);
+        }
+    }
+    synced_view = v;
+    return v;
+}
+
+scope_view_t scope_frame_begin(void)
+{
+    const scope_view_t v = scope_pool_sync();
+    scope_snapshot_take();
+    return v;
+}
 
 /* ═══════════════════════════════════════════════════════════════════
  * Layout constants
@@ -391,34 +529,22 @@ static void draw_one_badge(uint16_t x, uint16_t y, const char *label,
 #define MEAS_NA  "--"
 
 /*
- * Measure one channel's live capture record.
+ * Measure one channel's record of this draw pass.
  *
- * Returns false — and leaves *m zeroed — unless the FPGA has actually
- * delivered samples. fpga_data_ready() is the same gate the waveform plot
- * uses (see draw_demo_waveform), so the badges and the trace can never
- * disagree about whether what is on screen is real.
+ * `buf` is the pass's snapshot (snap_ch1/2), NULL when the FPGA has not
+ * delivered samples — the same gate the waveform plot uses (see
+ * draw_demo_waveform), so the badges and the trace can never disagree about
+ * whether what is on screen is real. The snapshot was copied under the frame
+ * generation check (scope_snapshot_take; it replaces the per-pass retry of
+ * audit 2026-08-20 P0.2), so badges, trace and Freq describe one record.
  */
 static bool measure_live_channel(const volatile uint8_t *buf,
                                  scope_measure_t *m)
 {
     memset(m, 0, sizeof(*m));
-    if (!fpga_data_ready() || buf == NULL)
+    if (buf == NULL)
         return false;
-
-    /* Tear-checked read (audit 2026-08-20, P0.2). fpga.c now stages each
-     * capture and commits it in a ~10 µs window bracketed by the frame
-     * generation counter (odd = commit in progress); a commit landing inside
-     * our analysis pass would splice two frames through every statistic, so
-     * re-run the pass when the generation moved. Commits arrive at ≤ ~34 Hz,
-     * so the second attempt virtually always stands; after three, accept the
-     * torn result (pre-fix behavior) rather than spin. The volatile cast is
-     * safe because the generation check is what detects concurrent writes. */
-    for (int attempt = 0; attempt < 3; attempt++) {
-        uint32_t g0 = fpga_acq_frame_generation();
-        scope_measure_record((const uint8_t *)buf, FPGA_ADC_BUF_SIZE, m);
-        if ((g0 & 1u) == 0u && fpga_acq_frame_generation() == g0)
-            break;
-    }
+    scope_measure_record((const uint8_t *)buf, FPGA_ADC_BUF_SIZE, m);
     return m->valid;
 }
 
@@ -660,10 +786,12 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
     char buf[16];
     scope_measure_t m1, m2;
 
+    /* The pass's snapshot (stage-295): the badges describe the record the
+     * trace shows. */
     const bool have1 = ss->ch1.enabled &&
-                       measure_live_channel(fpga_get_ch1_buf(), &m1);
+                       measure_live_channel(snap_ch1(), &m1);
     const bool have2 = ss->ch2.enabled &&
-                       measure_live_channel(fpga_get_ch2_buf(), &m2);
+                       measure_live_channel(snap_ch2(), &m2);
     const uint16_t na = th->text_secondary;   /* dim: nothing to report */
 
     /* ── Row 1 — CH1 ─────────────────────────────────────────────── */
@@ -711,16 +839,11 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
         _Static_assert(FPGA_ADC_BUF_SIZE == SCOPE_FREQ_MAX_N,
                        "estimator window must match the capture buffer");
 
+        /* From the pass's snapshot, already tear-checked (stage-295). */
         bool fe = false;
-        if (have1) {
-            for (int attempt = 0; attempt < 3; attempt++) {
-                uint32_t g0 = fpga_acq_frame_generation();
-                fe = scope_freq_estimate((const uint8_t *)fpga_get_ch1_buf(),
-                                         FPGA_ADC_BUF_SIZE, fs, &fr);
-                if ((g0 & 1u) == 0u && fpga_acq_frame_generation() == g0)
-                    break;
-            }
-        }
+        if (have1)
+            fe = scope_freq_estimate((const uint8_t *)snap_ch1(),
+                                     FPGA_ADC_BUF_SIZE, fs, &fr);
         if (fe) {
             freq_hz = fr.hz;
             freq_stale = 0u;
@@ -870,6 +993,16 @@ void scope_popup_overlay_tick(void)
     if (popup_expired()) { popup_frames = 0; return; }
     if (!popup_painted)
         draw_popup_box(theme_get());
+}
+
+/* The spectrum and X-Y views repaint their whole area every pass, like the
+ * time view's full path, so they paint the box the same way: every pass until
+ * it expires. Before stage-295 they never painted it, so a popup raised there
+ * (STOP, "PERSIST OFF") never started its 500 ms and stayed active until the
+ * time view, keeping the redraw gate busy all that while. */
+void scope_popup_paint(void)
+{
+    draw_popup(theme_get());
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -1032,9 +1165,9 @@ static int16_t trigger_marker_y(const scope_state_t *ss, const autofit_t *a)
  * draw_demo_waveform() will (same soft-trigger offset, same band split). */
 static int16_t trigger_marker_y_full(const scope_state_t *ss)
 {
-    const volatile uint8_t *b1 = fpga_get_ch1_buf();
-    const volatile uint8_t *b2 = fpga_get_ch2_buf();
-    if (!fpga_data_ready() || b1 == NULL || b2 == NULL)
+    const volatile uint8_t *b1 = snap_ch1();
+    const volatile uint8_t *b2 = snap_ch2();
+    if (b1 == NULL || b2 == NULL)
         return trigger_marker_y(ss, NULL);
     const bool src2 = (ss->trigger.source == TRIG_SRC_CH2);
     const bool c1 = ss->ch1.enabled, c2 = ss->ch2.enabled;
@@ -1080,7 +1213,7 @@ static void mask_overlay_begin(void)
      * so they are not gated on the generation: gating them would blink them
      * off for the frame between a commit and its verdict. */
     g_mask_bounds_on = g_mask_ov_on && scope_mask_state() == MASK_PF_READY;
-    g_mask_ov_gen = fpga_acq_frame_generation();
+    g_mask_ov_gen = g_snap_gen;   /* the record this pass draws (stage-295) */
 }
 
 /* Mask bounds for screen column x of channel ch, as two y values through the
@@ -1390,8 +1523,10 @@ void draw_demo_waveform(uint32_t frame)
          * synthetic demo fallback permanently. */
         scope_mark_acquisition_ready();
 
-        const volatile uint8_t *ch1_buf = fpga_get_ch1_buf();
-        const volatile uint8_t *ch2_buf = fpga_get_ch2_buf();
+        /* The pass's snapshot (stage-295, D-3): one record for the whole
+         * trace, its trigger offset and its badges. */
+        const volatile uint8_t *ch1_buf = snap_ch1();
+        const volatile uint8_t *ch2_buf = snap_ch2();
 
         /* Re-triggering DISABLED — see note in demo waveform fallback.
          * TODO: re-enable once SPI3 protocol is confirmed working. */
@@ -1696,7 +1831,9 @@ static void draw_cursors(void)
 
 static void draw_persistence_overlay(uint32_t frame)
 {
-    if (!persist_enabled) return;
+    /* The buffer is claimed by scope_pool_sync(); a refused claim draws no
+     * overlay instead of writing through a null buffer. */
+    if (!persist_enabled || !persist_is_initialized()) return;
 
     /* Feed demo waveform y-values into persistence buffer */
     static const int8_t sin_lut_p[64] = {
@@ -2021,9 +2158,9 @@ static void draw_scope_debug(const theme_t *th)
      * samples are a stuck constant (analog/trigger problem); if they spread,
      * real signal is arriving and the fault is downstream in rendering. */
     {
-        const volatile uint8_t *cb = fpga_get_ch1_buf();
+        const volatile uint8_t *cb = snap_ch1();
         uint8_t lo = 0xFF, hi = 0x00;
-        for (uint32_t i = 0; i < FPGA_ADC_BUF_SIZE; i++) {
+        for (uint32_t i = 0; cb != NULL && i < FPGA_ADC_BUF_SIZE; i++) {
             uint8_t v = cb[i];
             if (v < lo) lo = v;
             if (v > hi) hi = v;
@@ -2136,9 +2273,11 @@ void draw_xy_screen(void)
     const uint16_t cx   = x0 + side / 2;
     const uint16_t cy   = y0 + side / 2;
 
-    /* One-time bring-up: offset DACs (CH1 DAC1 + CH2 TMR13/PA6) and the shared
-     * persistence buffer, borrowed here for the phosphor trail (X-Y and the
-     * time-domain persistence overlay never run at once). */
+    /* One-time bring-up: offset DACs (CH1 DAC1 + CH2 TMR13/PA6). The shared
+     * persistence buffer for the phosphor trail is claimed, cleared and set to
+     * a short tail by scope_pool_sync() on every entry to X-Y (stage-295: the
+     * one-time claim here used to take the pool under a live FFT, and later
+     * entries drew into whatever owned the pool by then). */
     static bool xy_init = false;
     static int  xy_dac1 = 2048, xy_dac2 = 2048;
     if (!xy_init) {
@@ -2146,9 +2285,6 @@ void draw_xy_screen(void)
         scope_trigger_ch2_init();
         scope_trigger_dac_raw((uint16_t)xy_dac1);
         scope_trigger_ch2_raw((uint16_t)xy_dac2);
-        if (!persist_is_initialized()) persist_init();
-        persist_set_mode(PERSIST_LOW);             /* short phosphor tail */
-        persist_clear();
         xy_init = true;
     }
 
@@ -2161,37 +2297,15 @@ void draw_xy_screen(void)
     font_draw_string(4, SCOPE_TOP + 2, "X-Y", th->text_secondary,
                      th->background, &font_small);
 
-    const volatile uint8_t *xb = fpga_get_ch1_buf();
-    const volatile uint8_t *yb = fpga_get_ch2_buf();
-    bool have = fpga_data_ready() && xb != NULL && yb != NULL
-                && persist_is_initialized();
-
-    /* Snapshot buffers live on the FreeRTOS heap, not in .bss: these 2 KB
-     * put the guest-flavour links over the RAM ceiling (make guest stopped
-     * linking at 352 B over on main alone, before fw_loader's buffers even
-     * joined it — #29). Allocated once, on first X-Y frame with data, and
-     * kept; on this heap (32 KB, ~14 KB measured free) the failure path is
-     * decorative, but it fails to "no snapshot", never to a null deref. */
-    static uint8_t *xy_xs, *xy_ys;
-    if (have && (xy_xs == NULL || xy_ys == NULL)) {
-        if (xy_xs == NULL) xy_xs = pvPortMalloc(FPGA_ADC_BUF_SIZE);
-        if (xy_ys == NULL) xy_ys = pvPortMalloc(FPGA_ADC_BUF_SIZE);
-        if (xy_xs == NULL || xy_ys == NULL) have = false;
-    }
+    /* The pass's snapshot (stage-295): coherent, so X and Y are one record.
+     * It replaces this view's own heap copy (2 KB of FreeRTOS heap freed). */
+    const uint8_t *const xs = (const uint8_t *)snap_ch1();
+    const uint8_t *const ys = (const uint8_t *)snap_ch2();
+    bool have = xs != NULL && ys != NULL && persist_is_initialized();
 
     persist_decay();                     /* fade the whole buffer once per frame */
 
     if (have) {
-        /* Coherent snapshot (odd generation = acq commit in progress). */
-        uint8_t *const xs = xy_xs;
-        uint8_t *const ys = xy_ys;
-        for (int t = 0; t < 4; t++) {
-            uint32_t g0 = fpga_acq_frame_generation();
-            memcpy(xs, (const void *)xb, FPGA_ADC_BUF_SIZE);
-            memcpy(ys, (const void *)yb, FPGA_ADC_BUF_SIZE);
-            if ((g0 & 1u) == 0u && fpga_acq_frame_generation() == g0)
-                break;
-        }
 
         uint8_t xmin = 255, xmax = 0, ymin = 255, ymax = 0;
         for (uint16_t i = 0; i < FPGA_ADC_BUF_SIZE; i++) {
@@ -2402,8 +2516,9 @@ void draw_scope_live_frame(void)
 {
     const theme_t *th = theme_get();
     const scope_state_t *ss = scope_state_get();
-    const volatile uint8_t *b1 = fpga_get_ch1_buf();
-    const volatile uint8_t *b2 = fpga_get_ch2_buf();
+    /* The pass's snapshot (stage-295, D-3). */
+    const volatile uint8_t *b1 = snap_ch1();
+    const volatile uint8_t *b2 = snap_ch2();
 
     if (!b1 || !b2) return;
 
@@ -2708,22 +2823,27 @@ static float fft_live_rate_in_force(void)
     return scope_timebase_sample_rate(ss->timebase_idx);
 }
 
+/* AUTO in a spectrum view (input_handler.c): applied here, on the samples
+ * this draw just prepared, so only the display task touches the FFT pool. */
+static void scope_fft_auto_apply(const int16_t *sbuf, uint16_t n)
+{
+    if (!g_fft_auto_req)
+        return;
+    g_fft_auto_req = false;
+    if (n > 0)
+        fft_auto_configure(sbuf, n);
+}
+
 static fft_src_t fft_prepare_input(int16_t *sbuf, uint16_t *n_out,
                                    float *fs_out)
 {
-    const volatile uint8_t *b = fpga_get_ch1_buf();
+    const volatile uint8_t *b = snap_ch1();   /* tear-checked (stage-295) */
     *n_out = 0;
     *fs_out = 0.0f;
 
-    if (fpga_data_ready() && b != NULL) {
-        uint16_t n = 0;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            uint32_t g0 = fpga_acq_frame_generation();
-            n = fft_live_prepare((const uint8_t *)b, FPGA_ADC_BUF_SIZE,
-                                 sbuf, FFT_SIZE);
-            if ((g0 & 1u) == 0u && fpga_acq_frame_generation() == g0)
-                break;
-        }
+    if (b != NULL) {
+        uint16_t n = fft_live_prepare((const uint8_t *)b, FPGA_ADC_BUF_SIZE,
+                                      sbuf, FFT_SIZE);
         *fs_out = fft_live_rate_in_force();
         fft_set_sample_rate(*fs_out);
         *n_out = n;
@@ -2800,6 +2920,7 @@ static void draw_fft_region(uint16_t y_top, uint16_t height)
         return;
     }
     bool live = (src == FFT_SRC_LIVE);
+    scope_fft_auto_apply(sbuf, nsamp);
     fft_process(sbuf, nsamp, &fft_result);
 
     const float *draw_data = (fft_result.avg_db != NULL)
@@ -2964,8 +3085,8 @@ void draw_split_screen(uint32_t frame)
     /* Top half: the real CH1 record when there is one. Half-height, so the
      * same y-transform as the full trace with SCOPE_H replaced by the band
      * height — one screen column is still one sample. */
-    const volatile uint8_t *b1 = fpga_get_ch1_buf();
-    bool trace_live = fpga_data_ready() && b1 != NULL;
+    const volatile uint8_t *b1 = snap_ch1();
+    bool trace_live = b1 != NULL;
 
     if (trace_live) {
         uint16_t band_h = (uint16_t)(scope_bot - scope_top);
@@ -3071,6 +3192,7 @@ void draw_waterfall_screen(void)
         return;
     }
     bool live = (src == FFT_SRC_LIVE);
+    scope_fft_auto_apply(sbuf, nsamp);
     fft_process(sbuf, nsamp, &fft_result);
 
     /* Resolve the history buffer out of the FFT's pool tenancy. Returns NULL

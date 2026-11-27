@@ -37,6 +37,14 @@
 #define EXMC_SNTCFG0    (*(volatile uint32_t *)0xA0000004)  /* Bank 0 read timing */
 #define EXMC_SNWTCFG0   (*(volatile uint32_t *)0xA0000104)  /* Bank 0 write timing */
 
+/* Write timing for the ST7789V at HCLK = 240 MHz (4.17 ns per HCLK; AHB is
+ * not divided). The ST7789V datasheet's 8080 write cycle is tWC >= 66 ns,
+ * WRX low >= 15 ns and high >= 15 ns. Stock V1.2.0 and the bootloader write
+ * 0x00000202 (ADDSET 2 + DATAST 2 = 4 HCLK = 17 ns), about 4x too fast.
+ * 0x00000A06 = ADDSET 6 (25 ns) + DATAST 10 (42 ns) = 16 HCLK = 67 ns per
+ * write. Timing half of upstream PR #90 (2c68e37, deOliveira-R), stage-295. */
+#define LCD_EXMC_WRITE_TIMING  0x00000A06u
+
 /* ========================================================================
  * GD32F307 peripheral registers used for LCD GPIO init
  * ======================================================================== */

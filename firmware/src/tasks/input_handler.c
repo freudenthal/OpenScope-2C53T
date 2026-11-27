@@ -183,17 +183,10 @@ void input_handle_settings_ok(void)
                 math_op = 0;
             }
         } else if (settings_sub_selected == 1) {
-            /* Persistence: toggle on/off with pool lifecycle */
+            /* Persistence: toggle only. The display task claims or frees
+             * the pool when it next draws the scope (scope_pool_sync(),
+             * stage-295 S-4): a claim here raced the display task's FFT. */
             persist_enabled = !persist_enabled;
-            if (persist_enabled) {
-                /* Persistence needs the pool — evicts FFT if active */
-                if (fft_is_initialized())
-                    fft_deinit();
-                persist_init();
-                persist_set_mode(PERSIST_MEDIUM);
-            } else {
-                persist_deinit();
-            }
         } else if (settings_sub_selected == 2) {
             /* Back */
             settings_depth = 0;
@@ -620,27 +613,11 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
 #ifdef FEATURE_FFT
             if (scope_view != SCOPE_VIEW_TIME) {
                 /* Auto-configure the spectrum view on what it actually
-                 * analyses: the live CH1 record (head skipped, as the views
-                 * do) when there is one, the demo signal only otherwise —
-                 * and never in the live-capture builds, where the demo is
-                 * compiled out (scope_ui.c fft_prepare_input). */
-                int16_t *sbuf = fft_get_sample_buf();
-                const volatile uint8_t *b = fpga_get_ch1_buf();
-                if (sbuf && fpga_data_ready() && b != NULL) {
-                    uint16_t n = fft_live_prepare((const uint8_t *)b,
-                                                  FPGA_ADC_BUF_SIZE,
-                                                  sbuf, FFT_SIZE);
-                    if (n > 0)
-                        fft_auto_configure(sbuf, n);
-                }
-#if !(defined(FPGA_WARM_HANDOFF_TEST) && FPGA_WARM_HANDOFF_TEST)
-                else if (sbuf) {
-                    test_signal_generate(TEST_SIG_SQUARE, sbuf,
-                                         FFT_SIZE, fft_get_config()->sample_rate_hz,
-                                         1000.0f, 0.0f, 0.8f);
-                    fft_auto_configure(sbuf, FFT_SIZE);
-                }
-#endif
+                 * analyses (the frame's CH1 record, or the demo signal where
+                 * the demo is reachable): done by the display task on its
+                 * next spectrum draw, from the samples it just prepared, so
+                 * the key task never writes the FFT pool (stage-295 S-4). */
+                scope_fft_auto_request();
                 send_cmd(dq, cmd);
                 break;
             }
@@ -656,28 +633,12 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
 #ifdef FEATURE_FFT
     case BTN_PRM:
         if (current_mode == MODE_OSCILLOSCOPE) {
-            scope_view_t prev_view = scope_view;
+            /* View only. The display task claims the FFT pool for the
+             * spectrum views and frees it for time and X-Y when it next
+             * draws (scope_pool_sync(), stage-295 S-4). fft_init/deinit used
+             * to run here, under a display task that could be inside
+             * fft_process(). */
             scope_view = (scope_view_t)((scope_view + 1) % SCOPE_VIEW_COUNT);
-
-            /* Pool lifecycle: claim FFT pool when entering FFT views,
-             * release when returning to time-domain */
-            if (prev_view == SCOPE_VIEW_TIME && scope_view != SCOPE_VIEW_TIME) {
-                /* Entering FFT view — claim pool */
-                fft_config_t fft_cfg;
-                fft_cfg.window         = FFT_WINDOW_HANNING;
-                fft_cfg.sample_rate_hz = 44100.0f;
-                fft_cfg.ref_level_db   = 0.0f;
-                fft_cfg.db_range       = 80.0f;
-                fft_cfg.peak_count     = 4;
-                fft_cfg.avg_count      = 0;
-                fft_cfg.max_hold       = false;
-                fft_cfg.zoom_start_bin = 1;
-                fft_cfg.zoom_end_bin   = FFT_BINS - 1;
-                fft_init(&fft_cfg);
-            } else if (prev_view != SCOPE_VIEW_TIME && scope_view == SCOPE_VIEW_TIME) {
-                /* Returning to time-domain — release pool */
-                fft_deinit();
-            }
             send_cmd(dq, cmd);
         } else if (current_mode == MODE_SIGNAL_GEN) {
             /* Cycle frequency presets up to stock's 50 kHz ceiling:

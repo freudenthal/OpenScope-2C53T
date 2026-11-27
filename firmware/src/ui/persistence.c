@@ -6,18 +6,23 @@
 static uint8_t *persist_buf = 0;
 static persist_mode_t current_mode = PERSIST_OFF;
 
-void persist_init(void)
+bool persist_init(void)
 {
     persist_buf = shared_mem_acquire(SHMEM_OWNER_PERSISTENCE);
-    memset(persist_buf, 0, PERSIST_WIDTH * PERSIST_HEIGHT);
     current_mode = PERSIST_OFF;
+    if (!persist_buf)
+        return false;                /* held by another owner */
+    memset(persist_buf, 0, PERSIST_WIDTH * PERSIST_HEIGHT);
+    return true;
 }
 
 void persist_deinit(void)
 {
+    if (!persist_buf)
+        return;
     persist_buf = 0;
     current_mode = PERSIST_OFF;
-    shared_mem_release();
+    shared_mem_release(SHMEM_OWNER_PERSISTENCE);
 }
 
 bool persist_is_initialized(void)
@@ -47,6 +52,8 @@ void persist_add_trace(const uint16_t *y_values, uint8_t color_index)
 {
     uint16_t x, y;
     (void)color_index; /* Color is applied at render time, not stored in buffer */
+    if (!persist_buf)
+        return;
 
     for (x = 0; x < PERSIST_WIDTH; x++) {
         y = y_values[x];
@@ -86,6 +93,8 @@ void persist_decay(void)
     uint32_t i;
     uint32_t total = PERSIST_WIDTH * PERSIST_HEIGHT;
 
+    if (!persist_buf)
+        return;
     switch (current_mode) {
     case PERSIST_OFF:
         /* Clear everything each frame */
@@ -118,7 +127,7 @@ void persist_decay(void)
 
 uint8_t persist_get_intensity(uint16_t x, uint16_t y)
 {
-    if (x >= PERSIST_WIDTH || y >= PERSIST_HEIGHT) {
+    if (!persist_buf || x >= PERSIST_WIDTH || y >= PERSIST_HEIGHT) {
         return 0;
     }
     return persist_buf[y * PERSIST_WIDTH + x];

@@ -380,19 +380,18 @@ void lcd_fsmc_init(void)
      *   BUSTURN = 2  (bus turnaround phase = 2 HCLK cycles)
      *   CLKDIV  = 2
      *
-     * At 120 MHz HCLK, each cycle = ~8.3ns
-     * Read cycle time: (4 + 2 + 4) * 8.3ns = ~83ns
+     * HCLK is 240 MHz (AHB undivided), so each cycle = ~4.17ns and the
+     * read cycle is (4 + 2 + 4) * 4.17ns = ~42ns. Nothing in the app reads
+     * the panel's registers today (unchanged by stage-295).
      */
     EXMC_SNTCFG0 = 0x02020424;
 
     /*
-     * Write timing register (SNWTCFG0, used when EXTMOD=1):
-     *   ADDSET = 2 (address setup = 2 HCLK cycles = ~17ns)
-     *   DATAST = 2 (data phase = 2 HCLK cycles = ~17ns)
-     *
-     * Write is faster than read, matching ST7789V timing specs.
+     * Write timing register (SNWTCFG0, used when EXTMOD=1). Stock writes
+     * 0x00000202 (ADDSET 2 + DATAST 2 = 17ns at 240 MHz), below the
+     * ST7789V's 66ns write cycle; see LCD_EXMC_WRITE_TIMING in lcd.h.
      */
-    EXMC_SNWTCFG0 = 0x00000202;
+    EXMC_SNWTCFG0 = LCD_EXMC_WRITE_TIMING;
 
     /* Enable EXMC Bank 0 */
     EXMC_SNCTL0 |= 0x0001;

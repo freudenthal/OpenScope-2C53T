@@ -13,8 +13,14 @@
  *   3. Display code may opportunistically claim it for an off-screen tile, but
  *      must fall back to direct drawing when another feature owns the pool.
  *   4. Only one feature holds the pool at a time.
- *   5. Claiming auto-releases the previous holder (with notification).
+ *   5. A claim while another feature holds the pool is REFUSED (NULL); the
+ *      holder must release first. A release names its owner and frees only
+ *      that owner's claim (stage-295, S-4: a claim used to zero the pool under
+ *      the old holder, and any release freed whoever held it).
  *   6. Screenshot is a brief claim-use-release cycle (~500ms).
+ *   7. FFT and persistence claim and release on the display task only
+ *      (scope_pool_sync() in scope_ui.c); the key task only sets scope_view and
+ *      persist_enabled.
  */
 
 #ifndef SHARED_MEM_H
@@ -141,12 +147,14 @@ _Static_assert(SHMEM_NEED_DISPLAY <= SHMEM_POOL_SIZE &&
  * Core API
  * ═══════════════════════════════════════════════════════════════════ */
 
-/* Acquire the pool for a feature. Previous owner's data is invalidated.
- * Returns pointer to the pool buffer. */
+/* Acquire the pool for a feature. Returns the pool when the pool is free
+ * (zeroed on the claim) or already held by `owner` (contents kept); NULL when
+ * another owner holds it, and for SHMEM_OWNER_NONE or an out-of-range owner. */
 uint8_t *shared_mem_acquire(shmem_owner_t owner);
 
-/* Release the pool. Safe to call if not owned. */
-void shared_mem_release(void);
+/* Release `owner`'s claim. No effect (and counted) when `owner` does not hold
+ * the pool, so a stale release cannot free another feature's claim. */
+void shared_mem_release(shmem_owner_t owner);
 
 /* Check current owner */
 shmem_owner_t shared_mem_owner(void);
@@ -172,5 +180,10 @@ uint32_t shared_mem_owner_need(void);
 
 /* Get number of transitions (claims) since boot — useful for diagnostics */
 uint32_t shared_mem_transition_count(void);
+
+/* Claims refused (pool held by another owner) and releases ignored (caller
+ * was not the owner) since boot. */
+uint32_t shared_mem_refused_count(void);
+uint32_t shared_mem_bad_release_count(void);
 
 #endif /* SHARED_MEM_H */

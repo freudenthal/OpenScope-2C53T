@@ -120,6 +120,10 @@ _Static_assert(FFT_POOL_LAYOUT_END == SHMEM_NEED_FFT,
 static fft_config_t current_cfg;
 static bool initialized = false;
 static bool avg_primed = false;              /* Has avg_buf been initialized? */
+/* Set by the key-task setters, applied by fft_process() on the display task:
+ * only the task that owns the pool writes it (stage-295, S-4). */
+static volatile bool window_dirty = false;
+static volatile bool max_hold_reset_pending = false;
 
 /* ═══════════════════════════════════════════════════════════════════
  * Window coefficient computation
@@ -374,10 +378,12 @@ static void label_harmonics(fft_peak_t *peaks, uint8_t num_peaks)
  * Public API
  * ═══════════════════════════════════════════════════════════════════ */
 
-void fft_init(const fft_config_t *cfg)
+bool fft_init(const fft_config_t *cfg)
 {
     /* Acquire shared memory pool for FFT buffers */
     uint8_t *pool = shared_mem_acquire(SHMEM_OWNER_FFT);
+    if (!pool)
+        return false;                /* held by another owner: stay off */
     fft_setup_pointers(pool);
 
     current_cfg = *cfg;
@@ -389,6 +395,8 @@ void fft_init(const fft_config_t *cfg)
         current_cfg.zoom_end_bin = FFT_BINS - 1;
 
     compute_window(cfg->window);
+    window_dirty = false;
+    max_hold_reset_pending = false;
 #ifdef USE_CMSIS_DSP
     arm_rfft_fast_init_f32(&fft_instance, FFT_SIZE);
 #else
@@ -403,6 +411,7 @@ void fft_init(const fft_config_t *cfg)
     }
     avg_primed = false;
     initialized = true;
+    return true;
 }
 
 void fft_deinit(void)
@@ -410,7 +419,7 @@ void fft_deinit(void)
     if (!initialized)
         return;
     initialized = false;
-    shared_mem_release();
+    shared_mem_release(SHMEM_OWNER_FFT);
     /* Null out pointers so accidental use after deinit is safe */
     fft_buf = 0;
     window_coeffs = 0;
@@ -437,6 +446,15 @@ void fft_process(const int16_t *samples, uint16_t num_samples,
         return;
 
     uint16_t i;
+    if (window_dirty) {
+        window_dirty = false;
+        compute_window(current_cfg.window);
+    }
+    if (max_hold_reset_pending) {
+        max_hold_reset_pending = false;
+        for (i = 0; i < FFT_BINS; i++)
+            max_hold_buf[i] = -200.0f;
+    }
     uint16_t count = (num_samples < FFT_SIZE) ? num_samples : FFT_SIZE;
 
     result->num_bins = FFT_BINS;
@@ -597,7 +615,7 @@ void fft_set_sample_rate(float sample_rate_hz)
 void fft_set_window(fft_window_t window)
 {
     current_cfg.window = window;
-    compute_window(window);
+    window_dirty = true;
 }
 
 fft_window_t fft_cycle_window(void)
@@ -622,9 +640,7 @@ void fft_set_max_hold(bool enable)
 
 void fft_reset_max_hold(void)
 {
-    uint16_t i;
-    for (i = 0; i < FFT_BINS; i++)
-        max_hold_buf[i] = -200.0f;
+    max_hold_reset_pending = true;
 }
 
 float fft_adjust_ref_level(float delta_db)

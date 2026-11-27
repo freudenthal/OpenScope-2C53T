@@ -16,8 +16,9 @@ typedef enum {
     PERSIST_COUNT
 } persist_mode_t;
 
-/* Initialize persistence buffer (claims shared memory pool) */
-void persist_init(void);
+/* Initialize persistence buffer (claims shared memory pool). Returns false
+ * (not initialized) when another owner holds the pool. Display task only. */
+bool persist_init(void);
 
 /* Deinitialize persistence (releases shared memory pool) */
 void persist_deinit(void);

@@ -511,16 +511,21 @@ static void scope_render(uint32_t frame, redraw_action_t action)
 static void scope_render_inner(uint32_t frame, redraw_action_t action)
 {
     (void)action;
+    /* Pool owner for the view + the pass's record. The view it returns is
+     * its one read of scope_view (the key task writes it), so the view drawn
+     * is the view the pool was synced for. */
+    const scope_view_t view = scope_frame_begin();
 
 #ifdef FEATURE_FFT
-    if (scope_view == SCOPE_VIEW_FFT)       { ui_scope_full_draws++;
-                                              draw_fft_screen();        return; }
-    if (scope_view == SCOPE_VIEW_SPLIT)     { ui_scope_full_draws++;
-                                              draw_split_screen(frame); return; }
-    if (scope_view == SCOPE_VIEW_WATERFALL) { ui_scope_full_draws++;
-                                              draw_waterfall_screen();  return; }
-    if (scope_view == SCOPE_VIEW_XY)        { ui_scope_full_draws++;
-                                              draw_xy_screen();         return; }
+    if (view != SCOPE_VIEW_TIME) {
+        ui_scope_full_draws++;
+        if (view == SCOPE_VIEW_FFT)            draw_fft_screen();
+        else if (view == SCOPE_VIEW_SPLIT)     draw_split_screen(frame);
+        else if (view == SCOPE_VIEW_WATERFALL) draw_waterfall_screen();
+        else                                   draw_xy_screen();
+        scope_popup_paint();
+        return;
+    }
 #endif
 #ifndef EMULATOR_BUILD
     if (action == REDRAW_INCREMENTAL) {
@@ -530,6 +535,7 @@ static void scope_render_inner(uint32_t frame, redraw_action_t action)
         return;
     }
 #endif
+    (void)view;
     ui_scope_full_draws++;
     draw_scope_screen(frame);
 }
@@ -563,6 +569,7 @@ static void vDisplayTask(void *pvParameters)
     if (current_mode == MODE_MULTIMETER) {
         draw_meter_screen();
     } else {
+        (void)scope_frame_begin();
         draw_scope_screen(0);
     }
 
@@ -713,8 +720,9 @@ static void vDisplayTask(void *pvParameters)
 #ifdef FEATURE_FFT
             case DCMD_DRAW_FFT:
                 if (current_mode == MODE_OSCILLOSCOPE) {
-                    ui_scope_full_draws++;
-                    draw_fft_screen();
+                    /* Through scope_render: pool sync + snapshot first, and
+                     * the renderer of the view in force (stage-295). */
+                    scope_render(frame, REDRAW_FULL);
                     redraw_gate_mark(&scope_gate,
                                      scope_ui_epoch(scope_state_get()),
                                      frame, REDRAW_FULL);
@@ -1204,10 +1212,12 @@ int main(void)
          * resets the panel under the running app (white screen). */
         lcd_resx_hold_high();
 
-        /* EXMC config — proven working values */
+        /* EXMC config. Write timing: stock's 0x202 is a 17 ns write at
+         * HCLK 240 MHz, the ST7789V needs >= 66 ns (LCD_EXMC_WRITE_TIMING,
+         * stage-295: timing half of upstream PR #90). */
         *(volatile uint32_t *)0xA0000000 = 0x00005010;
         *(volatile uint32_t *)0xA0000004 = 0x02020424;
-        *(volatile uint32_t *)0xA0000104 = 0x00000202;
+        *(volatile uint32_t *)0xA0000104 = LCD_EXMC_WRITE_TIMING;
         *(volatile uint32_t *)0xA0000000 |= 0x0001;
         delay_ms(50);
 

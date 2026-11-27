@@ -12,6 +12,8 @@
 static uint8_t pool[SHMEM_POOL_SIZE] __attribute__((aligned(4)));
 static shmem_owner_t current_owner = SHMEM_OWNER_NONE;
 static uint32_t transitions = 0;
+static uint32_t refused = 0;
+static uint32_t bad_releases = 0;
 
 /* Owner names for diagnostics */
 static const char *owner_names[SHMEM_OWNER_COUNT] = {
@@ -45,18 +47,30 @@ static const uint32_t owner_needs[SHMEM_OWNER_COUNT] = {
 
 uint8_t *shared_mem_acquire(shmem_owner_t owner)
 {
-    if (current_owner != owner) {
-        /* New owner — zero the pool so stale data doesn't cause issues */
-        memset(pool, 0, SHMEM_POOL_SIZE);
-        current_owner = owner;
-        transitions++;
+    if (owner == SHMEM_OWNER_NONE || owner >= SHMEM_OWNER_COUNT)
+        return (uint8_t *)0;
+    if (current_owner == owner)
+        return pool;
+    if (current_owner != SHMEM_OWNER_NONE) {
+        /* Held by another feature: refuse. Zeroing it here would pull the
+         * buffers out from under that feature while it may still be using
+         * them (stage-295, S-4). */
+        refused++;
+        return (uint8_t *)0;
     }
+    /* New owner — zero the pool so stale data doesn't cause issues */
+    memset(pool, 0, SHMEM_POOL_SIZE);
+    current_owner = owner;
+    transitions++;
     return pool;
 }
 
-void shared_mem_release(void)
+void shared_mem_release(shmem_owner_t owner)
 {
-    current_owner = SHMEM_OWNER_NONE;
+    if (owner != SHMEM_OWNER_NONE && current_owner == owner)
+        current_owner = SHMEM_OWNER_NONE;
+    else
+        bad_releases++;
 }
 
 shmem_owner_t shared_mem_owner(void)
@@ -102,4 +116,14 @@ uint32_t shared_mem_owner_need(void)
 uint32_t shared_mem_transition_count(void)
 {
     return transitions;
+}
+
+uint32_t shared_mem_refused_count(void)
+{
+    return refused;
+}
+
+uint32_t shared_mem_bad_release_count(void)
+{
+    return bad_releases;
 }

@@ -663,6 +663,14 @@ bool esp_comm_transfer_active(void);
 /* ─── Remote protocol bindings ─── */
 
 void esp_comm_set_block_writer(esp_write_block_fn fn);
+/* stage-310: coalesce a frame's parts for the block writer. Off (default):
+ * one write per part (header, payload head, samples, checksum), as before.
+ * On: the same bytes in the fewest writes where every write but the last is
+ * a whole number of ESP_BLOCK_MERGE_PACKET bytes, so the USB link sends no
+ * short packet before the end of the frame (a short packet ends the host's
+ * read). Uses ESP_BLOCK_MERGE_PACKET bytes of the caller's stack. */
+#define ESP_BLOCK_MERGE_PACKET 64u
+void esp_comm_set_block_merge(bool on);
 void esp_comm_set_status_provider(esp_status_fn fn);
 void esp_comm_set_button_injector(esp_button_fn fn);
 void esp_comm_set_meter_provider(esp_meter_fn fn);

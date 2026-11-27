@@ -310,6 +310,20 @@ stay 0 until that work is bench-validated.
 
 ### 3.6 Throughput budget — read this before promising a frame rate
 
+**Measured (stage-310, unit #1, 2026-11-27).** From stage-310 each CDC write is one USB
+transfer (`usb tx oneshot`; the vendor IN interrupt continues a multi-packet transfer), the
+writer waits for its completion (timeout 1 s after the last packet that went, not after the
+start), a write that ends on a full packet gets a ZLP when the shell task goes idle, a reply
+frame goes out in whole 64-byte packets with only its last packet short (`usb merge on`), and
+the USB interrupt wakes the shell task when a request arrives (`usb idle wake`; the idle wait
+is capped at 10 ms). Host round trip, median of 100, before (64 B per tick, 10 ms idle sleep)
+→ after: `PING` 12.0 → 0.46 ms; `GET_WAVEFORM` CH1 28.0 → 2.3 ms; CH1+CH2 47.0 → 4.1 ms. The
+two-channel frame rate at 0x14 went from 21.1 to 32.3 frames/s. At 0x10 the frame rate is
+the record rate (3.27 frames/s, about one record per 0.31 s), not the link. The three
+switches stay in the shell for A/B (`usbstat` prints them and a request time split).
+
+The text below is the stage-030 analysis of the old path (`usb tx packet`):
+
 Derived from the code, **not measured**; treat as an upper bound to be verified on hardware.
 
 `usb_send_bytes()` (`usb_debug.c:145`) sends one 64-byte packet at a time and waits for the
@@ -444,7 +458,8 @@ good configuration.
 
 - **Does binary traffic on the shared endpoint disturb the ASCII shell in practice?** Reasoned
   through in §3.2, not tested.
-- **Is 64 kB/s the real ceiling?** §3.6 is derived from code. Someone should measure it.
+- **Is 64 kB/s the real ceiling?** Answered (stage-310, §3.6): it was the ceiling of the old
+  write path; one-shot writes and the idle wake removed it.
 - **Does streaming while capturing perturb acquisition?** Reading the FPGA config port on a
   running configured device is known to desynchronise acquisition (Experiment L, `CLAUDE.md`).
   Waveform reads use a different path (0x04/0x05), so this is probably fine — *probably* is not
@@ -539,6 +554,11 @@ the port and stops reading costs the shell task about 1 s, not one second per ch
   (`Device.open()`); bytes outside frames are decoder text.
 * `usbstat` line 5: `tx latch: latched= dropped_stalled= in_cancels= banners=`; line 6:
   `rx: lost_out_recovered=`.
+* stage-310, `usbstat` line 7: `usb tx: oneshot|packet merge=on|off idle=wake|sleep writes=
+  bytes= zlps= detached=` (`detached`: transfers cut off from the caller's buffer after a
+  1 s stall); line 8: `usb idle: waits= woken= shell stack free= words`; line 9: `usb req: n=
+  avg= max=` (first RX byte seen to last write complete), `to first tx`, `in tx`, `no tx`.
+  `usbstat timing reset` zeroes them. `usb tx|idle|merge` with no argument print the setting.
 
 ### 9.1 Device description, probe, remote badge (stage-086)
 

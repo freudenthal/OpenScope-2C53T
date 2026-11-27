@@ -113,4 +113,41 @@ bool usb_link_dtr_fell(uint8_t dtr_prev, uint8_t dtr_now);
 bool usb_link_banner_on_first_input(bool banner_sent, uint8_t first_byte,
                                     uint8_t sync_byte, bool loader_busy);
 
+/* ── stage-310: one-shot TX, its timeout, the ZLP, the wake-up ── */
+
+/* Longest IN transfer one usb_vcp_send_data() call can carry (uint16_t len). */
+#define USB_LINK_TX_MAX_TRANSFER  65535u
+
+/* Bytes the next usb_vcp_send_data() call sends of `remaining`. One-shot:
+ * the whole rest, split only above USB_LINK_TX_MAX_TRANSFER (the vendor IN
+ * interrupt continues a multi-packet transfer by itself). Packet mode (the
+ * stage-030 path): one max-size packet. */
+uint32_t usb_link_tx_chunk(uint32_t remaining, bool oneshot, uint16_t maxpacket);
+
+/* A ZLP is due when the last transfer ended on a full packet: without a short
+ * packet the host may keep the data in an open read and wait for more. The
+ * vendor stack sends ZLPs on EP0 only. */
+bool usb_link_tx_zlp_due(uint32_t last_len, uint16_t maxpacket);
+
+/* The TX wait times out `timeout` after the last progress, not after the
+ * start: a 38 KB transfer to a reading host takes longer than one packet to a
+ * stopped one. `marker` is any value that changes when a packet completes
+ * (the IN transfer's buffer pointer). Times in any one unit (ticks). */
+typedef struct {
+    uint32_t marker;
+    uint32_t since;
+} usb_link_tx_progress_t;
+
+void usb_link_tx_progress_start(usb_link_tx_progress_t *p, uint32_t marker, uint32_t now);
+bool usb_link_tx_progress_expired(usb_link_tx_progress_t *p, uint32_t marker,
+                                  uint32_t now, uint32_t timeout);
+
+/* What the USB interrupt wakes, from the class flags before and after the
+ * vendor handler ran: RX when g_rx_completed rose (data for the shell),
+ * TX when g_tx_completed rose (the writer can go on). 0 = wake nobody (SOF,
+ * a continued multi-packet transfer, setup traffic). */
+#define USB_LINK_WAKE_RX  0x1u
+#define USB_LINK_WAKE_TX  0x2u
+uint32_t usb_link_wake_bits(bool rx_before, bool rx_after, bool tx_before, bool tx_after);
+
 #endif /* USB_LINK_POLICY_H */

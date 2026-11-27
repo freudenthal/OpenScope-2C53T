@@ -65,6 +65,7 @@ static module_slot_info_t modules[ESP_MODULE_SLOT_COUNT];
 /* UART write function (set by caller) */
 static esp_write_fn uart_write = 0;
 static esp_write_block_fn block_write = 0;
+static bool block_merge = false;        /* stage-310, esp_comm_set_block_merge() */
 static esp_status_fn status_provider = 0;
 static esp_button_fn button_injector = 0;
 static esp_meter_fn meter_provider = 0;
@@ -110,6 +111,11 @@ void esp_comm_set_writer(esp_write_fn fn)
 void esp_comm_set_block_writer(esp_write_block_fn fn)
 {
     block_write = fn;
+}
+
+void esp_comm_set_block_merge(bool on)
+{
+    block_merge = on;
 }
 
 void esp_comm_set_status_provider(esp_status_fn fn)
@@ -289,6 +295,52 @@ const esp_packet_t *esp_comm_get_packet(void)
 
 /* ─── Packet sender ─── */
 
+/* stage-310 frame coalescer for the block writer. Bytes collect in `buf`
+ * until it holds one whole packet; a long part is sent straight from where
+ * it lives in whole packets; only the end of the frame goes out short. The
+ * bytes and their order are the same as without it. */
+typedef struct {
+    uint8_t  buf[ESP_BLOCK_MERGE_PACKET];
+    uint16_t fill;
+    bool     ok;
+} block_merge_t;
+
+static void merge_put(block_merge_t *m, const uint8_t *p, uint16_t n)
+{
+    if (!m->ok || n == 0)
+        return;
+    if (m->fill) {
+        uint16_t take = (uint16_t)(ESP_BLOCK_MERGE_PACKET - m->fill);
+        if (take > n)
+            take = n;
+        memcpy(&m->buf[m->fill], p, take);
+        m->fill = (uint16_t)(m->fill + take);
+        p += take;
+        n = (uint16_t)(n - take);
+        if (m->fill < ESP_BLOCK_MERGE_PACKET)
+            return;                         /* all of this part is in buf */
+        m->ok = block_write(m->buf, ESP_BLOCK_MERGE_PACKET);
+        m->fill = 0;
+        if (!m->ok)
+            return;
+    }
+    uint16_t direct = (uint16_t)(n - n % ESP_BLOCK_MERGE_PACKET);
+    if (direct) {
+        m->ok = block_write(p, direct);     /* a failure: no later write (m->ok) */
+        p += direct;
+        n = (uint16_t)(n - direct);
+    }
+    memcpy(m->buf, p, n);
+    m->fill = n;
+}
+
+static void merge_end(block_merge_t *m)
+{
+    if (m->ok && m->fill)
+        m->ok = block_write(m->buf, m->fill);
+    m->fill = 0;
+}
+
 /* One frame whose payload is two parts sent back to back (a header built on
  * the stack and samples that live elsewhere), so a 1 KB record is never
  * copied a second time just to sit behind its header. RAM is ~1.5 KB from
@@ -303,6 +355,18 @@ static void send_frame2(uint8_t cmd, const uint8_t *a, uint16_t alen,
     uint8_t chk = (uint8_t)(cmd ^ hdr[2] ^ hdr[3]) ^ esp_comm_checksum(a, alen)
                                                   ^ esp_comm_checksum(b, blen);
 
+    if (block_write && block_merge) {
+        /* Same stop rule as below: the first write that fails ends it. */
+        block_merge_t m;
+        m.fill = 0;
+        m.ok = true;
+        merge_put(&m, hdr, ESP_HEADER_SIZE);
+        merge_put(&m, a, alen);
+        merge_put(&m, b, blen);
+        merge_put(&m, &chk, ESP_CHECKSUM_SIZE);
+        merge_end(&m);
+        return;
+    }
     if (block_write) {
         /* One task writes the whole frame: nothing else can interleave.
          * Stop at the first part that did not go out: the host is not

@@ -58,9 +58,6 @@ enum {
     /* Working chunk of the lent scratch buffer — see fwl_buf below. */
     FWL_CHUNK       = FW_LOADER_SCRATCH_MIN,
 
-    /* See FW_LOADER_TIMEOUT_POLLS in the header — the shell task ages the
-     * drain of an aborted image against the same number. */
-    FWL_TIMEOUT_POLLS = FW_LOADER_TIMEOUT_POLLS,
 };
 
 #define FWL_MANIFEST_MAGIC 0x31435746u /* 'FWC1' little-endian */
@@ -81,7 +78,10 @@ static uint32_t fwl_crc_announced;
 static uint32_t fwl_received;
 static uint32_t fwl_running_crc;  /* pre-xorout */
 static uint32_t fwl_erase_mark;
-static uint32_t fwl_silence_polls;
+/* RX-silence clock (FW_LOADER_TIMEOUT_MS): begin() and feed() only mark
+ * activity; the next poll() reads the time. feed() has no clock of its own. */
+static bool     fwl_rx_activity;
+static uint32_t fwl_last_rx_ms;
 static uint32_t fwl_dirty_off = FW_LOADER_NO_DIRTY;
 
 /* RX chunk accumulator; also the CRC/verify read buffer and the
@@ -264,7 +264,7 @@ bool fw_loader_begin(uint32_t size, uint32_t crc32, uint8_t slot)
     fwl_error = FW_LOADER_ERR_NONE;
     fwl_received = 0;
     fwl_buf_fill = 0;
-    fwl_silence_polls = 0;
+    fwl_rx_activity = true;
 
     if (fwl_buf == NULL) {
         fwl_fail(FW_LOADER_ERR_NO_BUFFER);
@@ -400,7 +400,7 @@ void fw_loader_feed(const uint8_t *data, uint16_t len)
     if (fwl_state != FW_LOADER_RECEIVING) {
         return;
     }
-    fwl_silence_polls = 0;
+    fwl_rx_activity = true;
     while (len > 0) {
         uint32_t room = FWL_CHUNK - fwl_buf_fill;
         uint32_t take = len < room ? len : room;
@@ -436,12 +436,17 @@ void fw_loader_feed(const uint8_t *data, uint16_t len)
     }
 }
 
-void fw_loader_poll(void)
+void fw_loader_poll(uint32_t now_ms)
 {
     if (fwl_state != FW_LOADER_RECEIVING) {
         return;
     }
-    if (++fwl_silence_polls >= FWL_TIMEOUT_POLLS) {
+    if (fwl_rx_activity) {
+        fwl_rx_activity = false;
+        fwl_last_rx_ms = now_ms;
+        return;
+    }
+    if ((uint32_t)(now_ms - fwl_last_rx_ms) >= FW_LOADER_TIMEOUT_MS) {
         fwl_fail(FW_LOADER_ERR_TIMEOUT);
     }
 }

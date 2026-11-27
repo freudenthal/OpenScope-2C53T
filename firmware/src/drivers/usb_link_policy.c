@@ -108,3 +108,41 @@ bool usb_link_banner_on_first_input(bool banner_sent, uint8_t first_byte,
 {
     return !banner_sent && first_byte != sync_byte && !loader_busy;
 }
+
+uint32_t usb_link_tx_chunk(uint32_t remaining, bool oneshot, uint16_t maxpacket)
+{
+    uint32_t cap = oneshot ? USB_LINK_TX_MAX_TRANSFER : maxpacket;
+    return remaining > cap ? cap : remaining;
+}
+
+bool usb_link_tx_zlp_due(uint32_t last_len, uint16_t maxpacket)
+{
+    return last_len != 0 && maxpacket != 0 && (last_len % maxpacket) == 0;
+}
+
+void usb_link_tx_progress_start(usb_link_tx_progress_t *p, uint32_t marker, uint32_t now)
+{
+    p->marker = marker;
+    p->since = now;
+}
+
+bool usb_link_tx_progress_expired(usb_link_tx_progress_t *p, uint32_t marker,
+                                  uint32_t now, uint32_t timeout)
+{
+    if (marker != p->marker) {      /* a packet went: the clock starts again */
+        p->marker = marker;
+        p->since = now;
+        return false;
+    }
+    return (uint32_t)(now - p->since) >= timeout;
+}
+
+uint32_t usb_link_wake_bits(bool rx_before, bool rx_after, bool tx_before, bool tx_after)
+{
+    uint32_t bits = 0;
+    if (rx_after && !rx_before)
+        bits |= USB_LINK_WAKE_RX;
+    if (tx_after && !tx_before)
+        bits |= USB_LINK_WAKE_TX;
+    return bits;
+}

@@ -234,6 +234,7 @@ static void reset(void)
     desc_defaults();
     esp_comm_set_writer(0);
     esp_comm_set_block_writer(block_writer);
+    esp_comm_set_block_merge(false);
     esp_comm_set_status_provider(0);
     esp_comm_set_button_injector(0);
     esp_comm_set_meter_provider(0);
@@ -1638,9 +1639,62 @@ static void test_write_failure_ends_the_frame(void)
     CHECK(fail_calls == 3, "control: a reply with a payload is three writes when none fails");
 }
 
+/* stage-310: the coalescer sends the same bytes in fewer writes, and every
+ * write before the end of a frame is whole 64-byte packets (no short packet
+ * ends the host's read in the middle of a frame). */
+static int wlens[32];
+static int wlen_n;
+static bool len_writer(const uint8_t *d, uint16_t n)
+{
+    if (wlen_n < (int)(sizeof(wlens) / sizeof(wlens[0])))
+        wlens[wlen_n++] = n;
+    return block_writer(d, n);
+}
+
+static void test_block_merge(void)
+{
+    static uint8_t plain[4096];
+    uint8_t buf[16], mask = 3;
+    size_t plain_len;
+    int plain_calls;
+
+    reset(); esp_comm_set_waveform_provider(wave_provider);
+    route(buf, frame(buf, ESP_CMD_GET_WAVEFORM, &mask, 1), 0);
+    plain_len = tx_len; plain_calls = block_calls;
+    memcpy(plain, tx, tx_len);
+    CHECK(plain_calls == 8, "control: unmerged two-channel waveform is 4 writes per channel");
+
+    reset(); esp_comm_set_waveform_provider(wave_provider);
+    esp_comm_set_block_writer(len_writer); wlen_n = 0;
+    esp_comm_set_block_merge(true);
+    route(buf, frame(buf, ESP_CMD_GET_WAVEFORM, &mask, 1), 0);
+    CHECK(tx_len == plain_len && memcmp(tx, plain, plain_len) == 0,
+          "merged: the same bytes in the same order");
+    CHECK(wlen_n == 6 && wlens[0] == 64 && wlens[1] == 960 && wlens[2] == 29 &&
+          wlens[3] == 64 && wlens[4] == 960 && wlens[5] == 29,
+          "merged waveform frame (1053 B): 64 + 960 + 29, twice");
+
+    reset(); esp_comm_set_block_writer(len_writer); wlen_n = 0;
+    esp_comm_set_block_merge(true);
+    route(buf, frame(buf, ESP_CMD_PING, 0, 0), 0);
+    CHECK(wlen_n == 1 && tx[0] == ESP_SYNC_BYTE && tx[1] == ESP_RSP_DATA,
+          "merged PING reply: one write");
+
+    /* The stage-150 stop rule holds: the first failed write ends the frame. */
+    reset(); esp_comm_set_waveform_provider(wave_provider);
+    fail_calls = 0; fail_on_call = 2;
+    esp_comm_set_block_writer(failing_writer);
+    esp_comm_set_block_merge(true);
+    mask = 1;
+    route(buf, frame(buf, ESP_CMD_GET_WAVEFORM, &mask, 1), 0);
+    CHECK(fail_calls == 2 && tx_len == 64, "merged: a failed write mid-frame ends it");
+    esp_comm_set_block_merge(false);
+}
+
 int main(void)
 {
     printf("test_remote_proto\n");
+    test_block_merge();
     test_text_passes_through_untouched();
     test_frame_between_text_keeps_order();
     test_frame_split_across_usb_packets();

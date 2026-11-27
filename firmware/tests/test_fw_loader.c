@@ -167,10 +167,19 @@ static void test_timeout_recovers(void)
     make_image(img, SZ);
     uint32_t crc = crc32_ref(img, SZ);
 
+    /* stage-310: the timeout is a clock time (FW_LOADER_TIMEOUT_MS), not a
+     * count of polls: a shell task that wakes on USB events polls at any
+     * rate. Many polls in a short time must not time out. */
     CHECK(fw_loader_begin(SZ, crc, 1), "begin ok");
-    fw_loader_feed(img, 1000);          /* partial, then silence */
-    for (int i = 0; i < 400; ++i)
-        fw_loader_poll();
+    fw_loader_poll(1000);               /* first poll after begin: clock starts */
+    for (int i = 0; i < 100000; ++i)
+        fw_loader_poll(1000 + (uint32_t)i / 100u);   /* 100,000 polls in 1 s */
+    CHECK(fw_loader_active(), "100,000 polls in 1 s must not time out (clock, not count)");
+    fw_loader_feed(img, 1000);          /* data at t = 2000 ... */
+    fw_loader_poll(2000);               /* ... restarts the silence clock */
+    fw_loader_poll(4999);
+    CHECK(fw_loader_active(), "2999 ms after the last data: still receiving");
+    fw_loader_poll(5000);
     CHECK(fw_loader_state() == FW_LOADER_ERROR &&
           fw_loader_error() == FW_LOADER_ERR_TIMEOUT,
           "silence must time out (state=%d err=%d)",
@@ -181,6 +190,15 @@ static void test_timeout_recovers(void)
     CHECK(fw_loader_begin(SZ, crc, 1), "retry begin ok");
     feed_in_chunks(img, SZ, 4096);
     CHECK(fw_loader_state() == FW_LOADER_STAGED, "retry must stage");
+
+    /* Silence from begin() with no data at all (the stage-310 bench check):
+     * 3000 ms after the first poll. And across the 32-bit clock wrap. */
+    CHECK(fw_loader_begin(SZ, crc, 1), "begin ok (no data follows)");
+    fw_loader_poll(0xFFFFF800u);
+    fw_loader_poll(0x000003B7u);        /* 2999 ms later, across the wrap */
+    CHECK(fw_loader_active(), "wrap: 2999 ms must not time out");
+    fw_loader_poll(0x000003B8u);        /* 3000 ms */
+    CHECK(fw_loader_error() == FW_LOADER_ERR_TIMEOUT, "wrap: 3000 ms of silence must time out");
 }
 
 /* The loader owns no buffer; on target the shell task lends its bus scratch.
@@ -334,8 +352,8 @@ static void test_slot_check(void)
 
     /* 5. A torn staging of ours (FWCP + partial data) is accepted again. */
     fw_loader_feed(img + 600, 2400);
-    for (int i = 0; i < 400; ++i)
-        fw_loader_poll();
+    fw_loader_poll(0);
+    fw_loader_poll(FW_LOADER_TIMEOUT_MS);
     CHECK(fw_loader_error() == FW_LOADER_ERR_TIMEOUT, "partial transfer must time out");
     CHECK(!fw_loader_install_slot(1), "fwswap of a torn FWCP slot must refuse");
     stage(1, img, SZ, "re-stage over a torn staging of ours");

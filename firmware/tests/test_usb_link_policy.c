@@ -196,9 +196,71 @@ static void test_banner_on_first_input(void)
     CHECK(!usb_link_banner_on_first_input(false, 'h', 0xAA, true), "loader busy or draining: no banner");
 }
 
+/* stage-310: one-shot chunk plan. */
+static void test_tx_chunk(void)
+{
+    CHECK(usb_link_tx_chunk(1053, true, 64) == 1053, "one-shot: a waveform frame in one transfer");
+    CHECK(usb_link_tx_chunk(38400, true, 64) == 38400, "one-shot: a screen in one transfer");
+    CHECK(usb_link_tx_chunk(65535, true, 64) == 65535, "one-shot: up to 65,535 B in one call");
+    CHECK(usb_link_tx_chunk(65536, true, 64) == 65535, "one-shot: split only above 65,535 B");
+    CHECK(usb_link_tx_chunk(100000, true, 64) == 65535, "one-shot: first part of a long write");
+    CHECK(usb_link_tx_chunk(1, true, 64) == 1, "one-shot: one byte");
+    CHECK(usb_link_tx_chunk(1053, false, 64) == 64, "packet mode: one 64-byte packet");
+    CHECK(usb_link_tx_chunk(29, false, 64) == 29, "packet mode: the short rest");
+    CHECK(usb_link_tx_chunk(64, false, 64) == 64, "packet mode: exactly one packet");
+}
+
+static void test_tx_zlp_due(void)
+{
+    CHECK(usb_link_tx_zlp_due(64, 64), "64 B: ends on a full packet, ZLP due");
+    CHECK(usb_link_tx_zlp_due(4096, 64), "4096 B (flash dump): ZLP due");
+    CHECK(usb_link_tx_zlp_due(38400, 64), "38,400 B (screen): ZLP due");
+    CHECK(!usb_link_tx_zlp_due(1053, 64), "1053 B: short last packet, no ZLP");
+    CHECK(!usb_link_tx_zlp_due(63, 64), "63 B: no ZLP");
+    CHECK(!usb_link_tx_zlp_due(65, 64), "65 B: no ZLP");
+    CHECK(!usb_link_tx_zlp_due(0, 64), "nothing sent: no ZLP");
+    CHECK(!usb_link_tx_zlp_due(64, 0), "no packet size: no ZLP (no divide by 0)");
+}
+
+static void test_tx_progress(void)
+{
+    usb_link_tx_progress_t p;
+    usb_link_tx_progress_start(&p, 0x1000, 50);
+    CHECK(!usb_link_tx_progress_expired(&p, 0x1000, 50, 1000), "at the start: not expired");
+    CHECK(!usb_link_tx_progress_expired(&p, 0x1000, 1049, 1000), "999 ticks, no progress: not yet");
+    CHECK(usb_link_tx_progress_expired(&p, 0x1000, 1050, 1000), "1000 ticks, no progress: expired");
+
+    usb_link_tx_progress_start(&p, 0x1000, 0);
+    CHECK(!usb_link_tx_progress_expired(&p, 0x1040, 900, 1000), "a packet went at 900: clock restarts");
+    CHECK(!usb_link_tx_progress_expired(&p, 0x1040, 1500, 1000), "600 ticks after progress: not expired "
+          "(1500 after the start: a start-counted timeout would have fired)");
+    CHECK(usb_link_tx_progress_expired(&p, 0x1040, 1900, 1000), "1000 ticks after the last progress: expired");
+
+    usb_link_tx_progress_start(&p, 7, 0xFFFFFF00u);
+    CHECK(!usb_link_tx_progress_expired(&p, 7, 0xFFFFFF10u, 1000),
+          "near the wrap: 16 ticks, not expired (start + timeout wraps past now)");
+    CHECK(!usb_link_tx_progress_expired(&p, 7, 0x00000100u, 1000), "tick wrap: 512 ticks, not expired");
+    CHECK(usb_link_tx_progress_expired(&p, 7, 0x000002E8u, 1000), "tick wrap: 1000 ticks, expired");
+}
+
+static void test_wake_bits(void)
+{
+    CHECK(usb_link_wake_bits(false, true, true, true) == USB_LINK_WAKE_RX, "OUT packet arrived: wake RX");
+    CHECK(usb_link_wake_bits(false, false, false, true) == USB_LINK_WAKE_TX, "IN transfer done: wake TX");
+    CHECK(usb_link_wake_bits(false, true, false, true) == (USB_LINK_WAKE_RX | USB_LINK_WAKE_TX),
+          "both in one interrupt: both");
+    CHECK(usb_link_wake_bits(true, true, true, true) == 0, "flags already set (SOF, setup): nobody");
+    CHECK(usb_link_wake_bits(false, false, false, false) == 0, "packet continued, nothing done: nobody");
+    CHECK(usb_link_wake_bits(true, false, true, false) == 0, "flags cleared (task side): nobody");
+}
+
 int main(void)
 {
     printf("test_usb_link_policy\n");
+    test_tx_chunk();
+    test_tx_zlp_due();
+    test_tx_progress();
+    test_wake_bits();
     test_classify_stall();
     test_count_lost();
     test_heal_due();

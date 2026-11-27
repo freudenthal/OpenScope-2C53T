@@ -15,7 +15,7 @@ Three C suites run here (stage-155), each base build with -Werror:
   * test_remote_proto.c    against esp_comm.c        (MUTATIONS)
   * test_usb_link_policy.c against usb_link_policy.c (POLICY_MUTATIONS): the
     CDC link decisions usb_debug.c makes (stall, heal, TX gates, RX watchdog,
-    DTR)
+    DTR; stage-310: one-shot chunk, ZLP, progress timeout, IRQ wake)
   * test_esp_comm.c        against esp_comm.c with ESP_COMM_TRANSFER_STUBS=1
     (base run only; the framing guards are mutated through test_remote_proto)
 """
@@ -61,6 +61,21 @@ class Mutation:
 
 
 MUTATIONS: tuple[Mutation, ...] = (
+    Mutation(
+        name="frame coalescer sends a long part with a short packet inside (stage-310)",
+        old="    uint16_t direct = (uint16_t)(n - n % ESP_BLOCK_MERGE_PACKET);",
+        new="    uint16_t direct = n;",
+    ),
+    Mutation(
+        name="frame coalescer drops the end of the frame (stage-310)",
+        old="    if (m->ok && m->fill)\n        m->ok = block_write(m->buf, m->fill);",
+        new="    (void)block_write;",
+    ),
+    Mutation(
+        name="frame coalescer writes the end after a failed write (stage-310)",
+        old="    if (m->ok && m->fill)\n        m->ok = block_write(m->buf, m->fill);",
+        new="    if (m->fill)\n        m->ok = block_write(m->buf, m->fill);",
+    ),
     Mutation(
         name="SET_MODE NOT_READY without the mode reached (stage-300)",
         old="    if (r == ESP_CTRL_NOT_READY && control_ops->get_state) {",
@@ -609,6 +624,27 @@ MUTATIONS: tuple[Mutation, ...] = (
 
 # ── stage-155: usb_link_policy.c, the CDC link decisions usb_debug.c makes ──
 POLICY_MUTATIONS: tuple[Mutation, ...] = (
+    Mutation("TX chunk: one-shot still cut into packets (stage-310)",
+             "    uint32_t cap = oneshot ? USB_LINK_TX_MAX_TRANSFER : maxpacket;",
+             "    uint32_t cap = maxpacket; (void)oneshot;"),
+    Mutation("TX chunk: no split above 65,535 B (stage-310)",
+             "    return remaining > cap ? cap : remaining;", "    (void)cap;\n    return remaining;"),
+    Mutation("ZLP never sent (stage-310)",
+             "    return last_len != 0 && maxpacket != 0 && (last_len % maxpacket) == 0;",
+             "    (void)last_len; (void)maxpacket;\n    return false;"),
+    Mutation("ZLP after an empty write (stage-310)",
+             "    return last_len != 0 && maxpacket != 0 && (last_len % maxpacket) == 0;",
+             "    return maxpacket != 0 && (last_len % maxpacket) == 0;"),
+    Mutation("TX timeout counted from the start, not the last progress (stage-310)",
+             "        p->marker = marker;\n        p->since = now;\n        return false;",
+             "        p->marker = marker;\n        return false;"),
+    Mutation("TX timeout breaks at the tick wrap (stage-310)",
+             "    return (uint32_t)(now - p->since) >= timeout;", "    return now >= p->since + timeout;"),
+    Mutation("wake on RX level, not RX rise (stage-310)",
+             "    if (rx_after && !rx_before)", "    if (rx_after)"),
+    Mutation("no wake on TX completion (stage-310)",
+             "    if (tx_after && !tx_before)\n        bits |= USB_LINK_WAKE_TX;\n",
+             "    (void)tx_before; (void)tx_after;\n"),
     Mutation("stall: completion flag wins over a VALID packet",
              "    if (ept_tx_valid)\n        return USB_LINK_STALL_HOST_SLOW;",
              "    if (ept_tx_valid && !tx_completed)\n        return USB_LINK_STALL_HOST_SLOW;"),
@@ -875,7 +911,9 @@ class TestUsbLinkPolicy(_SuiteChecks, unittest.TestCase):
                    "usb_link_rx_completion_lost", "usb_link_rx_watchdog_step",
                    "usb_link_dtr_on_setup", "usb_link_dtr_reopen_on_input",
                    "usb_link_dtr_forget", "usb_link_forget_on_unconfigured",
-                   "usb_link_dtr_fell", "usb_link_banner_on_first_input"):
+                   "usb_link_dtr_fell", "usb_link_banner_on_first_input",
+                   "usb_link_tx_chunk", "usb_link_tx_zlp_due", "usb_link_tx_progress_start",
+                   "usb_link_tx_progress_expired", "usb_link_wake_bits"):
             self.assertIn(fn + "(", text, f"usb_debug.c does not call {fn}")
 
 

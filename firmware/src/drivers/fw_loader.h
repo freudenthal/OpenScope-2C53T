@@ -60,11 +60,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Shell-task loop iterations of RX silence before a transfer is declared dead
- * (~10 ms per idle iteration => ~3 s). Public because the shell task ages a
- * second deadline against it — the drain of an aborted image — and the two
- * must not drift apart. */
-#define FW_LOADER_TIMEOUT_POLLS 300u
+/* Milliseconds of RX silence before a transfer is declared dead. A clock
+ * time, not a count of shell-task loop passes (stage-310: the shell task
+ * now wakes on USB events, so a pass is no longer ~10 ms). Public because
+ * the shell task ages a second deadline against it — the drain of an aborted
+ * image — and the two must not drift apart. */
+#define FW_LOADER_TIMEOUT_MS 3000u
 
 typedef enum {
     FW_LOADER_IDLE = 0,
@@ -125,8 +126,10 @@ bool fw_loader_install_slot(uint8_t slot); /* fwswap: install from cache  */
 bool fw_loader_active(void);
 void fw_loader_feed(const uint8_t *data, uint16_t len);
 
-/* Called once per shell-task loop to age the RX-silence timeout. */
-void fw_loader_poll(void);
+/* Called once per shell-task loop to age the RX-silence timeout. now_ms is
+ * a free-running millisecond clock (wraps; only differences are used). The
+ * first poll after begin() or after data starts the silence clock. */
+void fw_loader_poll(uint32_t now_ms);
 
 /* ── Install breadcrumbs (2026-09-30, after EXP-57) ─────────────────────
  * EXP-57: `fwapply` hung on unit #1 inside the RAM installer, which has

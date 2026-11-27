@@ -123,10 +123,8 @@ void usb_delay_us(uint32_t us)
  * USB Interrupt Handler
  * ═══════════════════════════════════════════════════════════════════ */
 
-void USBFS_L_CAN1_RX0_IRQHandler(void)
-{
-    usbd_irq_handler(&usb_core_dev);
-}
+/* USBFS_L_CAN1_RX0_IRQHandler(): below the stage-310 TX state (it wakes the
+ * shell task and the TX waiter). */
 
 /* ═══════════════════════════════════════════════════════════════════
  * USB CDC Initialization
@@ -303,6 +301,340 @@ static void usb_cancel_armed_in(void)
 }
 #endif
 
+/* ═══════════════════════════════════════════════════════════════════
+ * stage-310: one-shot TX, wake on USB events, request timing
+ *
+ * Before: cdc_send_bytes() cut every write into 64-byte packets and polled
+ * g_tx_completed with vTaskDelay(1) before each one (one packet per 1 ms
+ * tick, ~64 KB/s), and the shell task slept 10 ms after every pass with no
+ * work (a request waited up to 10 ms before it was read).
+ *
+ * One-shot (CDC_TX_ONESHOT): one usb_vcp_send_data() call per write (the
+ * vendor IN interrupt continues a multi-packet transfer by itself), then the
+ * writer waits for the completion, so the caller's buffer (often on its
+ * stack) lives until the last packet is in packet memory. The wait times out
+ * 1 s after the last packet that went (not after the start); on a timeout
+ * the rest of the transfer is detached from the caller's buffer
+ * (ept_in.total_len = 0: the packet still armed completes, nothing after it
+ * is read from the buffer) and the stage-150 stall rules run unchanged: a
+ * packet still VALID latches the host-slow drop, a lost completion counts
+ * toward the heal. A write that ends on a full packet leaves a ZLP due; the
+ * shell task sends it when it goes idle (a frame split over several writes
+ * gets no ZLP in the middle). The frame coalescer in esp_comm.c makes every
+ * write of a frame but the last whole packets.
+ *
+ * Wake (USB_IDLE_WAKE): the USB interrupt notifies the shell task when an
+ * OUT packet arrived and the TX waiter when an IN transfer completed
+ * (usb_link_wake_bits()); the idle wait ends on a notification or after 10
+ * ms (the RTT poll, the frame gap timeout and the siggen lease still need
+ * passes).
+ *
+ * Both are run-time switches (`usb tx`, `usb idle`, `usb merge`) so one
+ * image measures before and after; the build flags set the boot value.
+ * ═══════════════════════════════════════════════════════════════════ */
+#ifndef CDC_TX_ONESHOT
+#define CDC_TX_ONESHOT 1
+#endif
+#ifndef USB_IDLE_WAKE
+#define USB_IDLE_WAKE 1
+#endif
+#define USB_TX_PROGRESS_TIMEOUT_MS  1000u
+#define USB_IDLE_WAIT_MS            10u
+
+typedef struct {
+    uint32_t count;
+    uint32_t max_us;
+    uint64_t sum_us;
+} usb_time_stat_t;
+
+static struct {
+    uint8_t  oneshot;            /* `usb tx oneshot|packet` */
+    uint8_t  idle_wake;          /* `usb idle wake|sleep` */
+    uint8_t  merge;              /* `usb merge on|off` (esp_comm coalescer) */
+    volatile uint8_t zlp_pending;
+    uint32_t writes;             /* usb_vcp_send_data() calls with data */
+    uint32_t bytes;
+    uint32_t zlps;
+    uint32_t detached;           /* transfers cut off from their buffer on a timeout */
+    uint32_t idle_waits;         /* idle passes (wait or sleep) */
+    uint32_t idle_wakes;         /* idle waits ended by a USB event, not the 10 ms */
+    /* One request = from the pass that read RX after an idle pass to the
+     * completion of the last write before the next idle pass. */
+    uint8_t  in_req;
+    uint8_t  req_tx;
+    uint32_t t_rx;               /* DWT cycles */
+    uint32_t t_first_tx;
+    uint32_t t_last_tx;
+    uint32_t tx_cyc;
+    uint32_t req_no_tx;
+    usb_time_stat_t req;         /* RX seen -> last TX complete */
+    usb_time_stat_t proc;        /* RX seen -> first TX start */
+    usb_time_stat_t tx;          /* time inside cdc_send_bytes() */
+} s_tx = { .oneshot = CDC_TX_ONESHOT, .idle_wake = USB_IDLE_WAKE, .merge = CDC_TX_ONESHOT };
+
+static TaskHandle_t s_shell_task;
+static TaskHandle_t volatile s_tx_waiter __attribute__((unused));
+
+static uint32_t usb_cyc(void)
+{
+#ifdef EMULATOR_BUILD
+    return 0;
+#else
+    return DWT->CYCCNT;
+#endif
+}
+
+static void __attribute__((unused)) usb_cyc_init(void)
+{
+#ifndef EMULATOR_BUILD
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+#endif
+}
+
+static void usb_time_add(usb_time_stat_t *s, uint32_t cyc)
+{
+    uint32_t mhz = system_core_clock / 1000000u;
+    uint32_t us = mhz ? cyc / mhz : 0;
+    s->count++;
+    s->sum_us += us;
+    if (us > s->max_us)
+        s->max_us = us;
+}
+
+static void usb_req_rx(void)
+{
+    if (s_tx.in_req)
+        return;
+    s_tx.in_req = 1;
+    s_tx.req_tx = 0;
+    s_tx.tx_cyc = 0;
+    s_tx.t_rx = usb_cyc();
+}
+
+static void usb_req_end(void)
+{
+    if (!s_tx.in_req)
+        return;
+    s_tx.in_req = 0;
+    if (!s_tx.req_tx) {
+        s_tx.req_no_tx++;
+        return;
+    }
+    usb_time_add(&s_tx.req, s_tx.t_last_tx - s_tx.t_rx);
+    usb_time_add(&s_tx.proc, s_tx.t_first_tx - s_tx.t_rx);
+    usb_time_add(&s_tx.tx, s_tx.tx_cyc);
+}
+
+/* A write on the shell task, inside a request, from t_enter until now. */
+static void __attribute__((unused)) usb_req_tx(uint32_t t_enter)
+{
+    if (!s_tx.in_req || xTaskGetCurrentTaskHandle() != s_shell_task)
+        return;
+    uint32_t now = usb_cyc();
+    if (!s_tx.req_tx) {
+        s_tx.req_tx = 1;
+        s_tx.t_first_tx = t_enter;
+    }
+    s_tx.tx_cyc += now - t_enter;
+    s_tx.t_last_tx = now;
+}
+
+#ifndef EMULATOR_BUILD
+static void usb_wake_from_isr(uint32_t bits)
+{
+    BaseType_t woken = pdFALSE;
+    TaskHandle_t waiter = s_tx_waiter;
+
+    if (bits == 0 || xTaskGetSchedulerState() != taskSCHEDULER_RUNNING)
+        return;
+    if ((bits & USB_LINK_WAKE_TX) && waiter != NULL) {
+        (void)xTaskNotifyFromISR(waiter, USB_LINK_WAKE_TX, eSetBits, &woken);
+        bits &= ~USB_LINK_WAKE_TX;
+    }
+    if (bits != 0 && s_shell_task != NULL)
+        (void)xTaskNotifyFromISR(s_shell_task, bits, eSetBits, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+#endif
+
+void USBFS_L_CAN1_RX0_IRQHandler(void)
+{
+#ifndef EMULATOR_BUILD
+    cdc_struct_type *pcdc = usb_core_dev.class_handler != NULL
+        ? (cdc_struct_type *)usb_core_dev.class_handler->pdata : NULL;
+    if (pcdc == NULL) {
+        usbd_irq_handler(&usb_core_dev);
+        return;
+    }
+    bool rx0 = pcdc->g_rx_completed != 0, tx0 = pcdc->g_tx_completed != 0;
+    usbd_irq_handler(&usb_core_dev);
+    usb_wake_from_isr(usb_link_wake_bits(rx0, pcdc->g_rx_completed != 0,
+                                         tx0, pcdc->g_tx_completed != 0));
+#else
+    usbd_irq_handler(&usb_core_dev);
+#endif
+}
+
+#if !DEBUG_SHELL_RTT_ONLY && !defined(EMULATOR_BUILD)
+/* The IN transfer's read position: moves each time a packet completes. */
+static uint32_t usb_tx_marker(void)
+{
+    return (uint32_t)(uintptr_t)usb_core_dev.ept_in[USBD_CDC_BULK_IN_EPT & 0x0F].trans_buf;
+}
+
+/* A timed-out transfer must not read its caller's buffer later. */
+static void usb_tx_detach(void)
+{
+    usb_ept_info *ept = &usb_core_dev.ept_in[USBD_CDC_BULK_IN_EPT & 0x0F];
+    nvic_irq_disable(USBFS_L_CAN1_RX0_IRQn);
+    if (ept->total_len != 0) {
+        ept->total_len = 0;
+        s_tx.detached++;
+    }
+    nvic_irq_enable(USBFS_L_CAN1_RX0_IRQn, 6, 0);
+}
+
+/* Wait until the IN transfer in flight completes. False = it stalled (1 s
+ * with no packet going), already counted and classified. */
+static bool usb_tx_wait(cdc_struct_type *pcdc)
+{
+    if (pcdc->g_tx_completed)
+        return true;
+    if (xTaskGetSchedulerState() != taskSCHEDULER_RUNNING) {
+        uint32_t spins = 1000;              /* the pre-scheduler rule of the packet path */
+        while (!pcdc->g_tx_completed && --spins) {
+        }
+        if (pcdc->g_tx_completed)
+            return true;
+        usb_tx_detach();
+        usb_tx_stalled(pcdc);
+        return false;
+    }
+    usb_link_tx_progress_t pr;
+    usb_link_tx_progress_start(&pr, usb_tx_marker(), xTaskGetTickCount());
+    s_tx_waiter = xTaskGetCurrentTaskHandle();
+    while (!pcdc->g_tx_completed) {
+        (void)xTaskNotifyWait(0, USB_LINK_WAKE_TX, NULL, 1);
+        if (pcdc->g_tx_completed)
+            break;
+        if (usb_link_tx_progress_expired(&pr, usb_tx_marker(), xTaskGetTickCount(),
+                                         pdMS_TO_TICKS(USB_TX_PROGRESS_TIMEOUT_MS))) {
+            s_tx_waiter = NULL;
+            usb_tx_detach();
+            usb_tx_stalled(pcdc);
+            return false;
+        }
+    }
+    s_tx_waiter = NULL;
+    return true;
+}
+
+/* The stage-150 latch gate before a write: false = drop this write. */
+static bool usb_tx_latch_pass(cdc_struct_type *pcdc)
+{
+    /* A host-slow stall latched: drop at once while the armed packet is
+     * still VALID (the host is still not reading). If the packet left but
+     * no completion came (TX NAK, flag 0: the #39 lost completion), unlatch
+     * and wait as usual, so the lost-completion stall is counted and the
+     * heal stays reachable. */
+    switch (usb_link_tx_latch_gate(
+                s_usb.tx_latched != 0, pcdc->g_tx_completed != 0,
+                (USB->ept[USBD_CDC_BULK_IN_EPT & 0x0F] & USB_TXSTS) == USB_TX_VALID)) {
+    case USB_LINK_TX_DROP_STALLED:
+        s_usb.tx_dropped_stalled++;
+        return false;
+    case USB_LINK_TX_CLEAR_LATCH:
+        s_usb.tx_latched = 0;
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
+static bool cdc_send_oneshot(cdc_struct_type *pcdc, const uint8_t *data, uint16_t len)
+{
+    while (len > 0) {
+        uint16_t chunk = (uint16_t)usb_link_tx_chunk(len, true, USBD_CDC_IN_MAXPACKET_SIZE);
+
+        if (!usb_tx_latch_pass(pcdc))
+            return false;
+        if (!usb_tx_wait(pcdc)) {           /* a ZLP or a detached transfer */
+            s_tx.zlp_pending = 1;           /* see below */
+            return false;
+        }
+        s_usb.consecutive = 0;
+
+        if (usb_vcp_send_data(&usb_core_dev, (uint8_t *)data, chunk) != SUCCESS) {
+            s_usb.tx_send_errors++;
+            return false;
+        }
+        s_tx.writes++;
+        s_tx.bytes += chunk;
+        s_tx.zlp_pending = usb_link_tx_zlp_due(chunk, USBD_CDC_IN_MAXPACKET_SIZE);
+        /* The IN interrupt reads `data` packet by packet until the transfer
+         * ends: the caller's buffer must live until then. */
+        if (!usb_tx_wait(pcdc)) {
+            /* Stalled: the packet still armed is a full one unless it was
+             * the short end of the transfer. Without a short packet after it
+             * the host holds it in an open read, and the head of this cut
+             * frame reaches the host only together with the next reply
+             * (bench, first stall run: the first PING after the pause timed
+             * out in the decoder). A ZLP after it is harmless either way. */
+            s_tx.zlp_pending = 1;
+            return false;
+        }
+        data += chunk;
+        len = (uint16_t)(len - chunk);
+    }
+    return true;
+}
+
+/* The shell task goes idle: end the last write with a ZLP if it ended on a
+ * full packet (the host may hold the data in an open read otherwise). */
+static void usb_tx_flush_zlp(void)
+{
+    if (!s_tx.zlp_pending)
+        return;
+    if (!usb_debug_connected() ||
+        usb_link_tx_open_gate(s_usb.dtr_opened != 0, s_usb.dtr != 0) == USB_LINK_TX_DROP_CLOSED) {
+        s_tx.zlp_pending = 0;               /* nobody reads: nothing to end */
+        return;
+    }
+    cdc_struct_type *pcdc = (cdc_struct_type *)usb_core_dev.class_handler->pdata;
+    if (!pcdc->g_tx_completed)
+        return;     /* a stalled packet still armed: the ZLP goes after the host takes it */
+    s_tx.zlp_pending = 0;
+    static uint8_t zlp_byte;                /* never sent: length 0 */
+    if (usb_vcp_send_data(&usb_core_dev, &zlp_byte, 0) == SUCCESS)
+        s_tx.zlps++;
+}
+
+static bool usb_rx_waiting(void)
+{
+    cdc_struct_type *pcdc = (cdc_struct_type *)usb_core_dev.class_handler->pdata;
+    return pcdc->g_rx_completed != 0;
+}
+#else
+static void usb_tx_flush_zlp(void) {}
+static bool usb_rx_waiting(void) { return false; }
+#endif
+
+/* The shell task's idle pass: wait for a USB event (10 ms cap) or sleep. */
+static void usb_idle_wait(void)
+{
+    s_tx.idle_waits++;
+    if (s_tx.idle_wake) {
+        if (usb_rx_waiting())
+            return;                         /* an OUT packet arrived during this pass */
+        if (xTaskNotifyWait(0, 0xFFFFFFFFu, NULL, pdMS_TO_TICKS(USB_IDLE_WAIT_MS)) == pdTRUE)
+            s_tx.idle_wakes++;
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(USB_IDLE_WAIT_MS));
+    }
+}
+
 void usb_debug_init(void)
 {
 #ifdef EMULATOR_BUILD
@@ -312,6 +644,7 @@ void usb_debug_init(void)
      * Use HICK (internal RC oscillator) with ACC calibration instead.
      * This is the standard AT32 approach for non-48/72/96/etc. clocks. */
     crm_usb_clock_source_select(CRM_USB_CLOCK_SOURCE_HICK);
+    usb_cyc_init();                     /* stage-310 request timing (DWT) */
 
     /* Enable ACC and configure calibration for USB SOF sync */
     crm_periph_clock_enable(CRM_ACC_PERIPH_CLOCK, TRUE);
@@ -352,9 +685,13 @@ bool usb_debug_connected(void)
 #endif
 }
 
+#if !DEBUG_SHELL_RTT_ONLY && !defined(EMULATOR_BUILD)
+static bool cdc_send_packets(cdc_struct_type *pcdc, const uint8_t *data, uint16_t len);
+#endif
+
 /* USB CDC half of the console output (also the remote protocol's writer).
  * Returns false when any part of `data` was not sent (the caller stops the
- * frame it is writing). */
+ * frame it is writing). stage-310: `usb tx oneshot` (default) or `packet`. */
 static bool cdc_send_bytes(const uint8_t *data, uint16_t len)
 {
 #if DEBUG_SHELL_RTT_ONLY || defined(EMULATOR_BUILD)
@@ -372,29 +709,25 @@ static bool cdc_send_bytes(const uint8_t *data, uint16_t len)
     }
 
     cdc_struct_type *pcdc = (cdc_struct_type *)usb_core_dev.class_handler->pdata;
+    uint32_t t_enter = usb_cyc();
+    bool ok = s_tx.oneshot ? cdc_send_oneshot(pcdc, data, len)
+                           : cdc_send_packets(pcdc, data, len);
+    usb_req_tx(t_enter);
+    return ok;
+#endif
+}
 
+#if !DEBUG_SHELL_RTT_ONLY && !defined(EMULATOR_BUILD)
+/* The stage-030 path (`usb tx packet`): one 64-byte packet per call, each
+ * after a vTaskDelay(1) poll of the previous one's completion. */
+static bool cdc_send_packets(cdc_struct_type *pcdc, const uint8_t *data, uint16_t len)
+{
     /* Send in 64-byte chunks (USB full-speed max packet) */
     while (len > 0) {
-        uint16_t chunk = (len > USBD_CDC_IN_MAXPACKET_SIZE) ?
-                         USBD_CDC_IN_MAXPACKET_SIZE : len;
+        uint16_t chunk = (uint16_t)usb_link_tx_chunk(len, false, USBD_CDC_IN_MAXPACKET_SIZE);
 
-        /* A host-slow stall latched: drop at once while the armed packet is
-         * still VALID (the host is still not reading). If the packet left but
-         * no completion came (TX NAK, flag 0: the #39 lost completion), unlatch
-         * and wait as usual, so the lost-completion stall is counted and the
-         * heal stays reachable. */
-        switch (usb_link_tx_latch_gate(
-                    s_usb.tx_latched != 0, pcdc->g_tx_completed != 0,
-                    (USB->ept[USBD_CDC_BULK_IN_EPT & 0x0F] & USB_TXSTS) == USB_TX_VALID)) {
-        case USB_LINK_TX_DROP_STALLED:
-            s_usb.tx_dropped_stalled++;
+        if (!usb_tx_latch_pass(pcdc))
             return false;
-        case USB_LINK_TX_CLEAR_LATCH:
-            s_usb.tx_latched = 0;
-            break;
-        default:
-            break;
-        }
 
         /* Wait for previous TX to complete (with timeout) */
         uint32_t timeout = 1000;
@@ -412,12 +745,14 @@ static bool cdc_send_bytes(const uint8_t *data, uint16_t len)
             s_usb.tx_send_errors++;
             return false;
         }
+        s_tx.writes++;
+        s_tx.bytes += chunk;
         data += chunk;
         len -= chunk;
     }
     return true;
-#endif
 }
+#endif
 
 /* Send raw bytes to the console.
  *
@@ -901,6 +1236,69 @@ static void cmd_usbstat(void)
         (unsigned)s_usb.tx_latched, (unsigned long)s_usb.tx_dropped_stalled,
         (unsigned)s_usb.in_cancels, (unsigned)s_usb.banners,
         (unsigned long)usb_rx_lost_completions);
+    /* stage-310: the switches, the write counters and the request split. */
+    usb_debug_printf(
+        "usb tx: %s merge=%s idle=%s writes=%lu bytes=%lu zlps=%lu detached=%lu\r\n"
+        "usb idle: waits=%lu woken=%lu shell stack free=%lu words\r\n",
+        s_tx.oneshot ? "oneshot" : "packet", s_tx.merge ? "on" : "off",
+        s_tx.idle_wake ? "wake" : "sleep",
+        (unsigned long)s_tx.writes, (unsigned long)s_tx.bytes, (unsigned long)s_tx.zlps,
+        (unsigned long)s_tx.detached, (unsigned long)s_tx.idle_waits,
+        (unsigned long)s_tx.idle_wakes,
+        (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+    usb_debug_printf(
+        "usb req: n=%lu avg=%lu us max=%lu us; to first tx avg=%lu max=%lu; "
+        "in tx avg=%lu max=%lu; no tx %lu\r\n",
+        (unsigned long)s_tx.req.count,
+        (unsigned long)(s_tx.req.count ? s_tx.req.sum_us / s_tx.req.count : 0),
+        (unsigned long)s_tx.req.max_us,
+        (unsigned long)(s_tx.proc.count ? s_tx.proc.sum_us / s_tx.proc.count : 0),
+        (unsigned long)s_tx.proc.max_us,
+        (unsigned long)(s_tx.tx.count ? s_tx.tx.sum_us / s_tx.tx.count : 0),
+        (unsigned long)s_tx.tx.max_us, (unsigned long)s_tx.req_no_tx);
+}
+
+/* `usbstat timing reset`: zero the stage-310 request split (the line of
+ * this command itself is the first request counted after it). */
+static void cmd_usbstat_timing(const char *args)
+{
+    if (strcmp(args, "reset") != 0) {
+        usb_send_str("Usage: usbstat timing reset\r\n");
+        return;
+    }
+    memset(&s_tx.req, 0, sizeof(s_tx.req));
+    memset(&s_tx.proc, 0, sizeof(s_tx.proc));
+    memset(&s_tx.tx, 0, sizeof(s_tx.tx));
+    s_tx.req_no_tx = 0;
+    s_tx.writes = s_tx.bytes = s_tx.zlps = 0;
+    s_tx.idle_waits = s_tx.idle_wakes = 0;
+    usb_send_str("usb timing: reset\r\n");
+}
+
+/* stage-310 run-time switches (before/after on one image). */
+static void cmd_usb_tx(const char *args)
+{
+    if (strcmp(args, "oneshot") == 0)     s_tx.oneshot = 1;
+    else if (strcmp(args, "packet") == 0) s_tx.oneshot = 0;
+    else if (*args) { usb_send_str("Usage: usb tx oneshot|packet\r\n"); return; }
+    usb_debug_printf("usb tx %s\r\n", s_tx.oneshot ? "oneshot" : "packet");
+}
+
+static void cmd_usb_idle(const char *args)
+{
+    if (strcmp(args, "wake") == 0)       s_tx.idle_wake = 1;
+    else if (strcmp(args, "sleep") == 0) s_tx.idle_wake = 0;
+    else if (*args) { usb_send_str("Usage: usb idle wake|sleep\r\n"); return; }
+    usb_debug_printf("usb idle %s\r\n", s_tx.idle_wake ? "wake" : "sleep");
+}
+
+static void cmd_usb_merge(const char *args)
+{
+    if (strcmp(args, "on") == 0)       s_tx.merge = 1;
+    else if (strcmp(args, "off") == 0) s_tx.merge = 0;
+    else if (*args) { usb_send_str("Usage: usb merge on|off\r\n"); return; }
+    esp_comm_set_block_merge(s_tx.merge != 0);
+    usb_debug_printf("usb merge %s\r\n", s_tx.merge ? "on" : "off");
 }
 
 static void cmd_usbstat_heal(const char *args)
@@ -2534,17 +2932,49 @@ parsed_screen_args:
     }
 }
 
+/* CRC-32 (zlib), 4 bits per step (stage-310: a 16-entry table, 64 B of
+ * flash; the bit-by-bit loop cost ~20 ms of a 38 KB screen dump). */
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data, uint32_t len)
 {
+    static const uint32_t nib[16] = {
+        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+    };
     crc = ~crc;
     for (uint32_t i = 0; i < len; i++) {
         crc ^= data[i];
-        for (uint8_t bit = 0; bit < 8; bit++) {
-            uint32_t mask = 0U - (crc & 1U);
-            crc = (crc >> 1) ^ (0xEDB88320U & mask);
-        }
+        crc = (crc >> 4) ^ nib[crc & 0x0Fu];
+        crc = (crc >> 4) ^ nib[crc & 0x0Fu];
     }
     return ~crc;
+}
+
+/* One row of `screen dumpbin` (indexed4, high nibble first) from the
+ * shadow. An even x is a byte copy: the shadow has the same layout. */
+static void dumpbin_row(uint8_t *dst, const uint8_t *bits, uint32_t x, uint32_t sy, uint32_t w)
+{
+    uint32_t row_len = (w + 1U) / 2U;
+    const uint8_t *src_row = &bits[sy * LCD_SHADOW_STRIDE];
+
+    if ((x & 1U) == 0) {
+        memcpy(dst, &src_row[x >> 1], row_len);
+        if (w & 1U)
+            dst[row_len - 1U] &= 0xF0U;     /* odd width: no pixel in the last low nibble */
+        return;
+    }
+    memset(dst, 0, row_len);
+    for (uint32_t col = 0; col < w; col++) {
+        uint32_t sx = x + col;
+        uint8_t src = src_row[sx >> 1];
+        uint8_t idx = (sx & 1U) ? (src & 0x0FU) : (src >> 4);
+        if ((col & 1U) == 0) {
+            dst[col >> 1] = (uint8_t)(idx << 4);
+        } else {
+            dst[col >> 1] |= idx;
+        }
+    }
 }
 
 static bool parse_screen_region_args(const char *args,
@@ -2583,6 +3013,10 @@ static bool parse_screen_region_args(const char *args,
            *x <= LCD_WIDTH - *w && *y <= LCD_HEIGHT - *h;
 }
 
+/* The shell's bus-snapshot scratch (defined with `spi3 read` below): the
+ * stage-310 dumpbin renders rows into it. Shell task only, never nested. */
+static uint8_t shell_bus_scratch[2 * FPGA_ADC_BUF_SIZE];
+
 static void cmd_screen_dumpbin(const char *args)
 {
     uint32_t x, y, w, h;
@@ -2605,17 +3039,7 @@ static void cmd_screen_dumpbin(const char *args)
 
     for (uint32_t row = 0; row < h; row++) {
         uint32_t sy = y + row;
-        memset(out_row, 0, row_len);
-        for (uint32_t col = 0; col < w; col++) {
-            uint32_t sx = x + col;
-            uint8_t src = bits[sy * LCD_SHADOW_STRIDE + (sx >> 1)];
-            uint8_t idx = (sx & 1U) ? (src & 0x0FU) : (src >> 4);
-            if ((col & 1U) == 0) {
-                out_row[col >> 1] = (uint8_t)(idx << 4);
-            } else {
-                out_row[col >> 1] |= idx;
-            }
-        }
+        dumpbin_row(out_row, bits, x, sy, w);
         crc = crc32_update(crc, out_row, row_len);
     }
 
@@ -2624,21 +3048,19 @@ static void cmd_screen_dumpbin(const char *args)
 
     uint32_t crc_sent = 0;
 
-    for (uint32_t row = 0; row < h; row++) {
-        uint32_t sy = y + row;
-        memset(out_row, 0, row_len);
-        for (uint32_t col = 0; col < w; col++) {
-            uint32_t sx = x + col;
-            uint8_t src = bits[sy * LCD_SHADOW_STRIDE + (sx >> 1)];
-            uint8_t idx = (sx & 1U) ? (src & 0x0FU) : (src >> 4);
-            if ((col & 1U) == 0) {
-                out_row[col >> 1] = (uint8_t)(idx << 4);
-            } else {
-                out_row[col >> 1] |= idx;
-            }
+    /* stage-310: whole rows into the shell scratch (12 full rows = 1920 B,
+     * whole 64-byte packets), one write each, so a full screen is 20 writes,
+     * not 240. Same bytes, same order; the trailer CRC is still of exactly
+     * the bytes sent (computed on the copy that goes out). */
+    uint32_t rows_per = (uint32_t)sizeof(shell_bus_scratch) / row_len;
+    for (uint32_t row = 0; row < h; ) {
+        uint32_t n = (h - row < rows_per) ? (h - row) : rows_per;
+        for (uint32_t k = 0; k < n; k++) {
+            dumpbin_row(&shell_bus_scratch[k * row_len], bits, x, y + row + k, w);
         }
-        crc_sent = crc32_update(crc_sent, out_row, row_len);
-        usb_send_bytes(out_row, (uint16_t)row_len);
+        crc_sent = crc32_update(crc_sent, shell_bus_scratch, n * row_len);
+        usb_send_bytes(shell_bus_scratch, (uint16_t)(n * row_len));
+        row += n;
     }
 
     /* The header CRC is of a first pass; on a live screen (moving trace) the
@@ -8672,6 +9094,14 @@ static const shell_cmd_t shell_cmds[] = {
           "usbstat                         USB CDC health + remote protocol counters (#39)\r\n"),
     CMD_A("usbstat heal", cmd_usbstat_heal, SC_NEEDARGS,
           "usbstat heal on|off             Self-heal a wedged CDC IN endpoint (soft reconnect)\r\n"),
+    CMD_A("usbstat timing", cmd_usbstat_timing, SC_NEEDARGS,
+          "usbstat timing reset            Zero the request time split (stage-310)\r\n"),
+    CMD_A("usb tx", cmd_usb_tx, 0,
+          "usb tx [oneshot|packet]         CDC write: one transfer, or 64 B per tick (stage-310)\r\n"),
+    CMD_A("usb idle", cmd_usb_idle, 0,
+          "usb idle [wake|sleep]           Shell idle: wake on USB events, or sleep 10 ms\r\n"),
+    CMD_A("usb merge", cmd_usb_merge, 0,
+          "usb merge [on|off]              Coalesce a reply frame into whole packets\r\n"),
     CMD_A("fwload", cmd_fwload, SC_NEEDARGS,
           "fwload <size> <crc32hex> [a|b]  Stage an image into W25Q cache slot a/b\r\n"
           "  then stream exactly <size> raw bytes (scripts/cdc_flash.py does both)\r\n"),
@@ -9639,6 +10069,7 @@ static void vUsbDebugTask(void *pvParameters)
     (void)pvParameters;
 
     dbg_shell_entered = 0xA5A5A5A5u;
+    s_shell_task = xTaskGetCurrentTaskHandle();     /* stage-310: the USB IRQ wakes it */
 
 #if USB_CONNECT_IN_TASK && !defined(EMULATOR_BUILD)
     /* U-2 experiment: the pull-up goes on with the scheduler running and the
@@ -9661,7 +10092,7 @@ static void vUsbDebugTask(void *pvParameters)
      * wait after the same silence the loader itself uses, so a host that never
      * sends the rest cannot leave the shell deaf to the operator. */
     uint32_t fwl_discard = 0;
-    uint32_t fwl_discard_idle = 0;
+    uint32_t fwl_discard_last_ms = 0;   /* stage-310: a clock, FW_LOADER_TIMEOUT_MS */
 
     /* The firmware loader borrows this task's bus scratch (the arena `spi3
      * read` / `spi3 frame` already share, 545a9d8) instead of owning a 512 B
@@ -9674,6 +10105,7 @@ static void vUsbDebugTask(void *pvParameters)
 
     esp_comm_init();
     esp_comm_set_block_writer(cdc_send_bytes);
+    esp_comm_set_block_merge(s_tx.merge != 0);
     esp_comm_set_status_provider(remote_status);
     esp_comm_set_button_injector(button_scan_inject);
     esp_comm_set_meter_provider(remote_meter);
@@ -9751,6 +10183,8 @@ static void vUsbDebugTask(void *pvParameters)
                 usb_rx_recover_lost_completion();
 #endif
                 uint16_t rx_len = usb_vcp_get_rxdata(&usb_core_dev, rx_buf);
+                if (rx_len > 0)
+                    usb_req_rx();           /* stage-310 request timing */
                 if (usb_link_dtr_reopen_on_input(usb_dtr_get(), rx_len)) {
                     /* Input with DTR low after an earlier host closed the
                      * port: a new host opened it without DTR (stage-150
@@ -9798,14 +10232,16 @@ static void vUsbDebugTask(void *pvParameters)
                                     sent < fw_loader_expected()
                                         ? fw_loader_expected() - sent
                                         : 0;
-                                fwl_discard_idle = 0;
+                                fwl_discard_last_ms =
+                                    (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
                             }
                         }
                     } else if (fwl_discard > 0) {
                         uint32_t drop = rx_len < fwl_discard ? rx_len
                                                              : fwl_discard;
                         fwl_discard -= drop;
-                        fwl_discard_idle = 0;
+                        fwl_discard_last_ms =
+                            (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
                         if (fwl_discard == 0) {
                             usb_send_str("fwload: aborted image drained; "
                                          "shell is listening again\r\n");
@@ -9846,7 +10282,7 @@ static void vUsbDebugTask(void *pvParameters)
          * the poll is what turns a wedged transfer back into a live shell. */
         {
             bool was_loading = fw_loader_active();
-            fw_loader_poll();
+            fw_loader_poll((uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS);
             if (was_loading && !fw_loader_active()) {
                 fwl_print_status();
                 /* A timeout kills the transfer too, and a host that merely
@@ -9858,7 +10294,7 @@ static void vUsbDebugTask(void *pvParameters)
                  * 3 s drain expiry, which reports itself. */
                 if (fw_loader_state() == FW_LOADER_ERROR) {
                     fwl_discard = fw_loader_expected() - fw_loader_bytes();
-                    fwl_discard_idle = 0;
+                    fwl_discard_last_ms = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
                 }
             }
         }
@@ -9866,16 +10302,18 @@ static void vUsbDebugTask(void *pvParameters)
         /* The drain waits on the same 3 s of silence the loader does: a host
          * that aborted and walked away must not cost the operator a shell. */
         if (fwl_discard > 0 && !did_work) {
-            if (++fwl_discard_idle >= FW_LOADER_TIMEOUT_POLLS) {
+            uint32_t now_ms = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+            if ((uint32_t)(now_ms - fwl_discard_last_ms) >= FW_LOADER_TIMEOUT_MS) {
                 fwl_discard = 0;
-                fwl_discard_idle = 0;
                 usb_send_str("fwload: stopped waiting for the aborted image; "
                              "shell is listening again\r\n");
             }
         }
 
         if (!did_work) {
-            vTaskDelay(pdMS_TO_TICKS(10));
+            usb_req_end();          /* stage-310: the request ended with the last write */
+            usb_tx_flush_zlp();
+            usb_idle_wait();
         }
     }
 }

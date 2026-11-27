@@ -92,7 +92,14 @@
  * ═══════════════════════════════════════════════════════════════════ */
 
 static char popup_text[32] = "";
-static uint8_t popup_frames = 0;  /* Countdown: show for N frames then dismiss */
+/* Non-zero while the scope popup is up. Until stage-290 this counted DRAWS
+ * (10, "~500 ms at 20 fps"), but a live frame takes ~75 ms and a full one
+ * ~400 ms on the unit, so a popup stayed up 0.8-4 s, and in STOP (no draws
+ * before stage-290) it never went away. It now ends on wall time:
+ * POPUP_MS after it was first painted (a full repaint takes ~400 ms, so
+ * counting from the raise would leave the box up for ~100 ms). */
+static uint8_t popup_frames = 0;
+static TickType_t popup_until;
 
 /* Has the box been painted for THIS popup? The incremental path paints it
  * once and then leaves it alone (see draw_scope_live_frame's hole); the full
@@ -100,7 +107,8 @@ static uint8_t popup_frames = 0;  /* Countdown: show for N frames then dismiss *
  * repaint the box and the text would strobe at the capture rate. */
 static bool popup_painted = false;
 
-#define POPUP_DURATION 10  /* ~500ms at 20fps */
+#define POPUP_DURATION 10  /* non-zero = up; the end is POPUP_MS (stage-290) */
+#define POPUP_MS       500u
 
 /* Popups outside the scope (2026-10-06, softkey UI P0; findings F15, F20).
  * The scope's popup is counted in scope frames, and only the scope renderer
@@ -122,8 +130,8 @@ void scope_show_popup(const char *text)
     }
     popup_text[i] = '\0';
     if (current_mode == MODE_OSCILLOSCOPE) {
-        popup_frames = POPUP_DURATION;
         popup_painted = false;
+        popup_frames = POPUP_DURATION;
     } else {
         popup_frames = 0;
         ov_pending = true;
@@ -178,6 +186,13 @@ void ui_popup_overlay_cancel(void)
 bool scope_popup_active(void)
 {
     return popup_frames > 0;
+}
+
+/* Wall-time end of the scope popup (stage-290): POPUP_MS after the box was
+ * first painted (draw_popup_box sets popup_until). */
+static bool popup_expired(void)
+{
+    return popup_painted && (int32_t)(xTaskGetTickCount() - popup_until) >= 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -302,6 +317,15 @@ static void draw_ground_markers(const scope_state_t *ss, const theme_t *th)
  * Trigger status badge
  * ═══════════════════════════════════════════════════════════════════ */
 
+/* The two badges at the top of the band (trigger status top right, STOP top
+ * centre). In STOP the live compositor leaves holes at them (stage-290). */
+#define TRIG_STATUS_W   44
+#define TRIG_STATUS_X   (LCD_WIDTH - TRIG_STATUS_W - 2)
+#define RUN_STOP_W      40
+#define RUN_STOP_X      ((LCD_WIDTH - RUN_STOP_W) / 2)
+#define STOP_DECO_TOP   (SCOPE_TOP + 2)
+#define STOP_DECO_BOT   (SCOPE_TOP + 18)
+
 static void draw_trigger_status(const scope_state_t *ss, const theme_t *th)
 {
     const char *label;
@@ -322,8 +346,8 @@ static void draw_trigger_status(const scope_state_t *ss, const theme_t *th)
     }
 
     /* Draw badge at top-right of waveform area */
-    uint16_t bw = 44;
-    uint16_t bx = LCD_WIDTH - bw - 2;
+    uint16_t bw = TRIG_STATUS_W;
+    uint16_t bx = TRIG_STATUS_X;
     uint16_t by = SCOPE_TOP + 2;
     lcd_fill_rect(bx, by, bw, 14, th->background);
     font_draw_string_right(LCD_WIDTH - 4, by + 1, label,
@@ -338,8 +362,8 @@ static void draw_run_stop(const scope_state_t *ss, const theme_t *th)
 {
     if (!ss->running) {
         /* Prominent STOP badge top-center */
-        uint16_t bw = 40;
-        uint16_t bx = (LCD_WIDTH - bw) / 2;
+        uint16_t bw = RUN_STOP_W;
+        uint16_t bx = RUN_STOP_X;
         lcd_fill_rect(bx, SCOPE_TOP + 2, bw, 16, th->warning);
         font_draw_string_center(LCD_WIDTH / 2, SCOPE_TOP + 4, "STOP",
                                 th->text_primary, th->warning, &font_small);
@@ -814,13 +838,15 @@ static void draw_popup_box(const theme_t *th)
     /* Centered text */
     font_draw_string_center(LCD_WIDTH / 2, POPUP_Y + 10, popup_text,
                             th->text_primary, th->background, &font_large);
+    if (!popup_painted)
+        popup_until = xTaskGetTickCount() + pdMS_TO_TICKS(POPUP_MS);
     popup_painted = true;
 }
 
 static void draw_popup(const theme_t *th)
 {
     if (popup_frames == 0) return;
-    popup_frames--;
+    if (popup_expired()) { popup_frames = 0; return; }
     draw_popup_box(th);
 }
 
@@ -841,9 +867,9 @@ static void draw_popup(const theme_t *th)
 void scope_popup_overlay_tick(void)
 {
     if (popup_frames == 0) return;
+    if (popup_expired()) { popup_frames = 0; return; }
     if (!popup_painted)
         draw_popup_box(theme_get());
-    popup_frames--;
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -2451,6 +2477,9 @@ void draw_scope_live_frame(void)
     if (hole_top < SCOPE_TOP) hole_top = SCOPE_TOP;
     if (hole_bot > band_bot)  hole_bot = band_bot;
     if (hole_top >= hole_bot) hole = false;
+    /* STOP badges: holes (below). The STOP transition moves the redraw epoch,
+     * so a full draw has painted them before any live frame in STOP. */
+    const bool stop_holes = !ss->running;
 
     for (uint16_t x = 0; x < LCD_WIDTH; x++) {
         /* One transform, shared with the full path — see autofit_prep. */
@@ -2494,16 +2523,30 @@ void draw_scope_live_frame(void)
          * When the countdown ends the hole closes and the very next live
          * frame paints the band back over it — no full repaint at either
          * end, which is the whole point of the change. */
-        uint16_t seg_top[2], seg_bot[2];
-        uint8_t  nseg = 1;
-        seg_top[0] = SCOPE_TOP;
-        seg_bot[0] = band_bot;
-        if (hole && x >= POPUP_X && x < POPUP_X + POPUP_W) {
-            seg_bot[0] = hole_top;
-            seg_top[1] = hole_bot;
-            seg_bot[1] = band_bot;
-            nseg = 2;
+        /* stage-290: in STOP the two badges at the top are holes too. The
+         * band used to paint over them and this function painted them back
+         * at the end: a ~40 ms blink of the STOP sign on every live frame,
+         * which in STOP now run for popups and the 1 s heartbeat. */
+        uint16_t seg_top[3], seg_bot[3];
+        uint8_t  nseg = 0;
+        uint16_t seg_y = SCOPE_TOP;
+        if (stop_holes &&
+            ((x >= RUN_STOP_X && x < RUN_STOP_X + RUN_STOP_W) ||
+             (x >= TRIG_STATUS_X && x < TRIG_STATUS_X + TRIG_STATUS_W))) {
+            seg_top[nseg] = seg_y;
+            seg_bot[nseg] = STOP_DECO_TOP;
+            nseg++;
+            seg_y = STOP_DECO_BOT;
         }
+        if (hole && x >= POPUP_X && x < POPUP_X + POPUP_W) {
+            seg_top[nseg] = seg_y;
+            seg_bot[nseg] = hole_top;
+            nseg++;
+            seg_y = hole_bot;
+        }
+        seg_top[nseg] = seg_y;
+        seg_bot[nseg] = band_bot;
+        nseg++;
 
         for (uint8_t sg = 0; sg < nseg; sg++) {
         if (seg_bot[sg] <= seg_top[sg]) continue;
@@ -2563,14 +2606,10 @@ void draw_scope_live_frame(void)
      * Cost of leaving it out: stale badges — a display bug. The version that
      * was here was a data-loss bug. Prefer the display bug. */
 
-    /* STOP badges (stage-082). The band above starts at SCOPE_TOP, so it
-     * painted over the STOP badges the full path draws: after a host STOP
-     * the LCD showed a frozen trace and no STOP sign (G-270). Two small
-     * fills and two strings, no sample reads -- not the hazard above. */
-    if (!ss->running) {
-        draw_trigger_status(ss, th);
-        draw_run_stop(ss, th);
-    }
+    /* STOP badges (stage-082, G-270): the band used to paint over them, so
+     * they were painted again here. Since stage-290 the band leaves holes at
+     * them in STOP (stop_holes above), and the full draw that every STOP
+     * transition causes paints them. */
 
 #ifdef SCOPE_DEBUG_OVERLAY
     /* Keep the counters moving; opaque fixed-width lines, no strip refill. */

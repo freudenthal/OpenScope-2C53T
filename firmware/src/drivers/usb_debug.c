@@ -6050,6 +6050,13 @@ static void cmd_meter_adc_snapshot(void)
                      meter_reading.valid ? 1U : 0U);
 }
 
+/* stage-290: scope draw time and display loop period (main.c). */
+extern volatile uint32_t ui_scope_full_draws, ui_scope_live_draws, ui_scope_skipped;
+extern volatile uint32_t ui_scope_draw_us, ui_scope_max_draw_us;
+extern volatile uint32_t ui_loop_period_us, ui_loop_max_period_us, ui_loop_count;
+extern volatile uint32_t ui_draw_period_us;
+extern volatile uint32_t ui_settings_draws, ui_settings_skipped;
+
 static void cmd_ui_dump(void)
 {
     meter_autoselect_status_t auto_st;
@@ -6093,6 +6100,13 @@ static void cmd_ui_dump(void)
                      (unsigned)auto_st.best_score,
                      (unsigned)auto_st.last_score,
                      auto_st.cancel_pending ? 1U : 0U);
+    usb_debug_printf("scope_ui full=%lu live=%lu skipped=%lu draw_us=%lu max_draw_us=%lu "
+                     "loops=%lu period_us=%lu max_period_us=%lu draw_period_us=%lu settings_draws=%lu "
+                     "settings_skipped=%lu\r\n",
+                     ui_scope_full_draws, ui_scope_live_draws, ui_scope_skipped,
+                     ui_scope_draw_us, ui_scope_max_draw_us,
+                     ui_loop_count, ui_loop_period_us, ui_loop_max_period_us,
+                     ui_draw_period_us, ui_settings_draws, ui_settings_skipped);
 }
 
 static void cmd_meter_wave(void)

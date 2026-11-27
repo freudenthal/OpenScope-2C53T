@@ -267,7 +267,51 @@ volatile uint32_t ui_scope_skipped     = 0;
 volatile uint32_t ui_siggen_full_draws = 0;
 volatile uint32_t ui_siggen_skipped    = 0;
 
+/* Scope draw time and display loop period (stage-290; `ui dump` line
+ * "scope_ui"). Microseconds from DWT->CYCCNT (240 MHz, wraps every ~17.9 s:
+ * one wrap is handled by the unsigned subtraction). draw_us is the last
+ * scope_render() call (queue or periodic path); period_us is the time from
+ * one loop pass to the next, measured where the queue wait returns. */
+volatile uint32_t ui_scope_draw_us      = 0;
+volatile uint32_t ui_scope_max_draw_us  = 0;
+volatile uint32_t ui_loop_period_us     = 0;
+volatile uint32_t ui_loop_max_period_us = 0;
+volatile uint32_t ui_loop_count         = 0;
+/* Period of the pass that drew the scope (draw time + the wait after it):
+ * the frame time a live trace sees. Most passes skip, so period_us alone
+ * mostly shows the idle 50 ms tick. */
+volatile uint32_t ui_draw_period_us     = 0;
+static bool g_scope_drew_this_pass;
+volatile uint32_t ui_settings_draws     = 0;
+volatile uint32_t ui_settings_skipped   = 0;
+
+static uint32_t ui_cycles(void)
+{
+#ifdef EMULATOR_BUILD
+    return 0;
+#else
+    static bool dwt_ready;
+    if (!dwt_ready) {
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+        dwt_ready = true;
+    }
+    return DWT->CYCCNT;
+#endif
+}
+
+static uint32_t ui_cycles_to_us(uint32_t cycles)
+{
+    uint32_t per_us = system_core_clock / 1000000U;
+    return cycles / (per_us ? per_us : 1U);
+}
+
 static redraw_gate_t scope_gate  = { 0, 0, 0, false, false };
+/* stage-290 (G-310, D-2): the settings screen. Drawn by queue commands as
+ * before; the periodic path repaints it when its epoch moves after a draw
+ * (a host set while the menu is open). Not primed = no periodic draw: the
+ * mode entry's DCMD_REDRAW_ALL paints it first. */
+static redraw_gate_t settings_gate = { 0, 0, 0, false, false };
 static redraw_gate_t siggen_gate = { 0, 0, 0, false, false };
 
 /* Hash of everything draw_scope_screen()/draw_fft_screen()/
@@ -387,6 +431,47 @@ static uint32_t siggen_ui_epoch(void)
     return h;
 }
 
+/* Hash of what draw_settings_screen() prints on depths 0-3 (stage-290,
+ * G-310). Depth 2 (About) hashes the depth only: its pool and heap lines
+ * move by themselves and would repaint the page. Depths 4-6 (component
+ * tester, resistor calculator, Bode) draw themselves and are not gated. */
+static uint32_t settings_ui_epoch(void)
+{
+    uint32_t h = REDRAW_EPOCH_SEED;
+    const scope_state_t *s = scope_state_get();
+
+    h = redraw_epoch_mix(h, (uint32_t)theme_get_id());
+    h = redraw_epoch_mix(h, (uint32_t)(uint8_t)settings_depth
+                            | ((uint32_t)(uint8_t)settings_selected << 8)
+                            | ((uint32_t)(uint8_t)settings_sub_selected << 16));
+    switch (settings_depth) {
+    case 0:
+        h = redraw_epoch_mix(h, (uint32_t)startup_mode);
+        break;
+    case 1:
+        h = redraw_epoch_mix(h, (uint32_t)s->ch1.coupling
+                                | ((uint32_t)s->ch1.probe << 4)
+                                | ((uint32_t)s->ch2.coupling << 8)
+                                | ((uint32_t)s->ch2.probe << 12)
+                                | ((uint32_t)s->trigger.mode << 16)
+                                | ((uint32_t)s->trigger.edge << 24));
+        break;
+    case 3:
+        h = redraw_epoch_mix(h, (uint32_t)math_enabled
+                                | ((uint32_t)math_op << 8)
+                                | ((uint32_t)persist_enabled << 16));
+        break;
+    default:
+        break;
+    }
+    return h;
+}
+
+static bool settings_depth_gated(void)
+{
+    return settings_depth >= 0 && settings_depth <= 3;
+}
+
 /* Can this frame be served by the flicker-free column compositor?
  * It draws the trace band only, so anything living outside that band or
  * layered on top (popup, cursors) forces the full path. */
@@ -411,7 +496,19 @@ static bool scope_incremental_available(const scope_state_t *s)
 
 /* Single scope render entry point, shared by the queue commands and the
  * periodic path so both always pick the same renderer for a given view. */
+static void scope_render_inner(uint32_t frame, redraw_action_t action);
+
 static void scope_render(uint32_t frame, redraw_action_t action)
+{
+    const uint32_t c0 = ui_cycles();
+    scope_render_inner(frame, action);
+    const uint32_t us = ui_cycles_to_us(ui_cycles() - c0);
+    ui_scope_draw_us = us;
+    if (us > ui_scope_max_draw_us) ui_scope_max_draw_us = us;
+    g_scope_drew_this_pass = true;
+}
+
+static void scope_render_inner(uint32_t frame, redraw_action_t action)
 {
     (void)action;
 
@@ -491,6 +588,7 @@ static void vDisplayTask(void *pvParameters)
             }
             redraw_gate_invalidate(&scope_gate);
             redraw_gate_invalidate(&siggen_gate);
+            redraw_gate_invalidate(&settings_gate);
             last_rendered_mode = current_mode;
         }
 
@@ -501,7 +599,32 @@ static void vDisplayTask(void *pvParameters)
          * which is exactly the countdown flicker this flag exists to stop.
          * The overlay owner ends with DCMD_REDRAW_ALL, which repaints
          * everything a dropped command would have. */
-        if (xQueueReceive(xDisplayQueue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
+        /* stage-290 (P-14): a tick is 50 ms of wall time, not 50 ms of waiting
+         * after the work (redraw_gate.h, redraw_tick_*). */
+        static TickType_t tick_due;
+        const bool got_cmd = (xQueueReceive(xDisplayQueue, &cmd,
+                                            (TickType_t)redraw_tick_wait(
+                                                (uint32_t)tick_due,
+                                                (uint32_t)xTaskGetTickCount())) == pdTRUE);
+        tick_due = (TickType_t)redraw_tick_advance((uint32_t)tick_due,
+                                                   (uint32_t)xTaskGetTickCount(),
+                                                   (uint32_t)pdMS_TO_TICKS(50));
+        {
+            static uint32_t last_pass;
+            static bool have_pass;
+            const uint32_t now = ui_cycles();
+            if (have_pass) {
+                const uint32_t us = ui_cycles_to_us(now - last_pass);
+                ui_loop_period_us = us;
+                if (us > ui_loop_max_period_us) ui_loop_max_period_us = us;
+                if (g_scope_drew_this_pass) ui_draw_period_us = us;
+            }
+            g_scope_drew_this_pass = false;
+            last_pass = now;
+            have_pass = true;
+            ui_loop_count++;
+        }
+        if (got_cmd) {
             if (ui_modal_active)
                 cmd = DCMD_NONE_MODAL_DROP;
             switch (cmd) {
@@ -537,7 +660,10 @@ static void vDisplayTask(void *pvParameters)
                     redraw_gate_mark(&siggen_gate, siggen_ui_epoch(),
                                      frame, REDRAW_FULL);
                 } else if (current_mode == MODE_SETTINGS) {
+                    ui_settings_draws++;
                     draw_settings_screen();
+                    redraw_gate_mark(&settings_gate, settings_ui_epoch(),
+                                     frame, REDRAW_FULL);
                 }
                 g_screen_painted = true;
                 break;
@@ -574,7 +700,10 @@ static void vDisplayTask(void *pvParameters)
                 break;
             case DCMD_DRAW_SETTINGS:
                 if (current_mode == MODE_SETTINGS) {
+                    ui_settings_draws++;
                     draw_settings_screen();
+                    redraw_gate_mark(&settings_gate, settings_ui_epoch(),
+                                     frame, REDRAW_FULL);
                     g_screen_painted = true;
                 }
                 break;
@@ -675,14 +804,21 @@ static void vDisplayTask(void *pvParameters)
                     g_mask_slot_epoch = me;
                 }
             }
-            if (ss_anim->running) {
+            /* stage-290 (G-170, D-1): the redraw gate runs in STOP too, so
+             * the STOP badge, popups and settings made in STOP reach the LCD.
+             * Inputs in STOP: no new capture, no animation (redraw_gate.h).
+             * The heartbeat stays gated on `running`: in STOP the acquisition
+             * task reads nothing (stage-082, C-90). */
+            const bool scope_running = ss_anim->running;
+            {
                 /* ── Scope heartbeat / acquisition re-arm ───────────
                  * Keep the existing warmup and cadence for now, but use the
                  * stock-like cmd-3 path instead of a bare SPI trigger. That
                  * re-applies timebase state before each queued read, matching
                  * the live shell experiments more closely. */
 #ifndef EMULATOR_BUILD
-                if ((frame - scope_entered_frame) >= 10 /* 500ms warmup */
+                if (scope_running
+                    && (frame - scope_entered_frame) >= 10 /* 500ms warmup */
                     && (frame % 7) == 0
                     && fpga.initialized) {
                     fpga_scope_heartbeat();
@@ -711,17 +847,21 @@ static void vDisplayTask(void *pvParameters)
                 uint16_t spi3_now = fpga.spi3_ok_count;
                 bool new_data = (spi3_now != last_spi3_ok);
                 last_spi3_ok = spi3_now;
+                static bool popup_was_active = false;
+                const bool popup_now = scope_popup_active();
 
                 redraw_query_t q;
                 q.frame            = frame;
                 q.epoch            = scope_ui_epoch(ss_anim);
                 /* A live popup counts as new data so the compositor runs on
-                 * every 50 ms tick while it is up. POPUP_DURATION is measured
-                 * in DRAWS, and on the incremental path draws follow capture,
-                 * so a quiet input would otherwise stretch a 500 ms popup to
-                 * ten seconds. This keeps the popup on wall-clock without
-                 * reintroducing a single full repaint. */
-                q.new_data         = new_data || scope_popup_active();
+                 * every 50 ms tick while it is up: the popup ends on wall time
+                 * (scope_ui.c POPUP_MS, stage-290; it counted draws before),
+                 * and only a draw can notice the end. The tick after it ended
+                 * counts too, so the band under the box is repainted at once
+                 * (redraw_scope_new_data). No full repaint is added. */
+                q.new_data         = redraw_scope_new_data(scope_running, new_data,
+                                                           popup_now, popup_was_active);
+                popup_was_active   = popup_now;
                 q.incremental_ok   = scope_incremental_available(ss_anim);
                 /* Only the full path can show a popup when the compositor is
                  * unavailable (demo trace, cursors on, FFT views). When it IS
@@ -735,8 +875,10 @@ static void vDisplayTask(void *pvParameters)
                 /* X-Y draws its own phosphor decay every frame, so it must
                  * tick at the fast floor (200 ms) rather than the 1 s anim
                  * cadence — otherwise the trail fades in visible 1 s steps. */
-                q.animating        = !scope_acquisition_ready() || persist_enabled
-                                     || scope_view == SCOPE_VIEW_XY;
+                q.animating        = redraw_scope_animating(scope_running,
+                                                            scope_acquisition_ready(),
+                                                            persist_enabled,
+                                                            scope_view == SCOPE_VIEW_XY);
                 q.full_min_frames  = SCOPE_FULL_MIN_FRAMES;
                 q.anim_tick_frames = (scope_view == SCOPE_VIEW_XY)
                                      ? SCOPE_FULL_MIN_FRAMES
@@ -778,6 +920,20 @@ static void vDisplayTask(void *pvParameters)
                 last_meter_submode = meter_submode;
                 g_screen_painted = true;
             }
+        } else if (current_mode == MODE_SETTINGS) {
+            /* stage-290 (G-310): repaint after a change that sent no queue
+             * command (a host SET_PROBE while the menu is open). */
+            if (settings_gate.primed && settings_depth_gated()) {
+                const uint32_t se = settings_ui_epoch();
+                if (se != settings_gate.drawn_epoch) {
+                    ui_settings_draws++;
+                    draw_settings_screen();
+                    redraw_gate_mark(&settings_gate, se, frame, REDRAW_FULL);
+                    g_screen_painted = true;
+                } else {
+                    ui_settings_skipped++;
+                }
+            }
         }
 
         /* Popups outside the scope (softkey UI P0, findings F15/F20): drawn
@@ -795,7 +951,10 @@ static void vDisplayTask(void *pvParameters)
                     redraw_gate_mark(&siggen_gate, siggen_ui_epoch(),
                                      frame, REDRAW_FULL);
                 } else if (current_mode == MODE_SETTINGS) {
+                    ui_settings_draws++;
                     draw_settings_screen();
+                    redraw_gate_mark(&settings_gate, settings_ui_epoch(),
+                                     frame, REDRAW_FULL);
                 }
             }
         }

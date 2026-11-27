@@ -498,6 +498,134 @@ static void check_frame_counter_wrap(bool verbose)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
+ * stage-290: the gate in STOP (G-170) and the wall-time tick (P-14).
+ * Each scenario runs with the real helpers and with a broken variant
+ * (`mut`); the broken variant must fail the same assertion.
+ * ═══════════════════════════════════════════════════════════════════ */
+
+typedef enum { S290_REAL = 0, S290_MUT_CAPTURE_IN_STOP, S290_MUT_NO_POPUP_TAIL,
+               S290_MUT_NO_STOP_GATE } s290_mut_t;
+
+static bool s290_new_data(s290_mut_t m, bool running, bool cap, bool pn, bool pp)
+{
+    if (m == S290_MUT_CAPTURE_IN_STOP) return cap || pn || pp;
+    if (m == S290_MUT_NO_POPUP_TAIL)   return (running && cap) || pn;
+    return redraw_scope_new_data(running, cap, pn, pp);
+}
+
+/* One STOP scene: `ticks` ticks, compositor available, a capture flag every
+ * tick (must be ignored), the epoch moves at `epoch_at` (0 = never), a
+ * popup of POPUP_DURATION draws raised at `popup_at` (0 = none). Returns
+ * draws; *box_off = first tick the band under the popup was repainted
+ * after the countdown ended; *epoch_lat = ticks from the epoch move to a
+ * FULL draw (-1 = none). */
+static uint32_t s290_stop_scene(s290_mut_t m, uint32_t ticks, uint32_t epoch_at,
+                                uint32_t popup_at, int *box_off, int *epoch_lat)
+{
+    redraw_gate_t g = { 0, 0, 0, false, false };
+    uint32_t epoch = 0x290;
+    uint8_t popup = 0;
+    bool prev = false, ended = false;
+    uint32_t draws = 0;
+    *box_off = -1;
+    *epoch_lat = -1;
+    for (uint32_t f = 0; f < ticks; f++) {
+        if (epoch_at && f == epoch_at) epoch++;
+        if (popup_at && f == popup_at) popup = 10;
+        const bool pn = popup > 0;
+        redraw_query_t q = { f, epoch, false, false, true, false,
+                             FW_FULL_MIN, FW_ANIM_TICK, FW_IDLE_LIVE };
+        q.new_data  = s290_new_data(m, false, true, pn, prev);
+        q.animating = redraw_scope_animating(false, true, false, false);
+        prev = pn;
+        redraw_action_t a = (m == S290_MUT_NO_STOP_GATE && f > 0)
+                            ? REDRAW_SKIP : redraw_gate_step(&g, &q);
+        if (a == REDRAW_SKIP) continue;
+        draws++;
+        if (epoch_at && f >= epoch_at && *epoch_lat < 0 && a == REDRAW_FULL)
+            *epoch_lat = (int)(f - epoch_at);
+        if (ended && *box_off < 0) *box_off = (int)f;
+        if (popup > 0) { popup--; if (popup == 0) ended = true; }
+    }
+    return draws;
+}
+
+static int s290_checks(s290_mut_t m, bool verbose)
+{
+    int before = failures_in_pass;
+    int box, lat;
+
+    /* 1. A settled STOP screen with captures flagged every tick: only the
+     *    1 s flicker-free heartbeat (10 s -> 10 draws, + the first paint). */
+    uint32_t d = s290_stop_scene(m, 200, 0, 0, &box, &lat);
+    if (verbose) printf("  STOP, capture flag each tick, 10 s: %u draws\n", d);
+    CHECK(d <= 11, "STOP must ignore captures: %u draws in 10 s", d);
+
+    /* 2. A setting changed in STOP reaches the screen on the same tick. */
+    (void)s290_stop_scene(m, 60, 30, 0, &box, &lat);
+    if (verbose) printf("  STOP, epoch moves at tick 30: FULL after %d ticks\n", lat);
+    CHECK(lat == 0, "a STOP setting must draw FULL at once, got %d", lat);
+
+    /* 3. A popup raised in STOP counts down on wall time and the band under
+     *    it is repainted on the tick after the last countdown step. */
+    (void)s290_stop_scene(m, 80, 0, 25, &box, &lat);
+    if (verbose) printf("  STOP, popup at tick 25: band repainted at tick %d\n", box);
+    CHECK(box >= 0 && box - 25 <= 11,
+          "STOP popup must be off the screen within 11 ticks, got %d", box < 0 ? -1 : box - 25);
+
+    /* 4. Wall-time tick: passes that cost 0/30/49 ms keep a 50 ms period;
+     *    70 ms passes run back to back (period <= 72 ms); a queue command
+     *    at +10 ms does not move the next tick; a 500 ms stall resyncs
+     *    with no burst. */
+    const uint32_t costs[] = { 0, 30, 49, 70 };
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t now = 1000, due = 0, last = 0, worst = 0, best = 0xFFFFFFFFu;
+        for (int pass = 0; pass < 40; pass++) {
+            uint32_t w = (m == S290_MUT_NO_STOP_GATE) ? 50u : redraw_tick_wait(due, now);
+            now += w;
+            due = redraw_tick_advance(due, now, 50);
+            if (pass > 2) {
+                uint32_t p = now - last;
+                if (p > worst) worst = p;
+                if (p < best) best = p;
+            }
+            last = now;
+            now += costs[i];
+        }
+        const uint32_t want = costs[i] < 50 ? 50 : costs[i] + 1;
+        if (verbose) printf("  tick, pass cost %2u ms: period %u..%u ms\n",
+                            costs[i], best, worst);
+        CHECK(best >= want - 1 && worst <= want + 1,
+              "pass cost %u ms: period %u..%u, want %u", costs[i], best, worst, want);
+    }
+    {
+        uint32_t due = 1050, now = 1010;        /* a command wakes the loop */
+        uint32_t d2 = redraw_tick_advance(due, now, 50);
+        CHECK(d2 == 1050, "a command must not move the tick (%u)", d2);
+        CHECK(redraw_tick_wait(due, now) == 40, "wait the rest of the tick");
+        now = 1600;                              /* 500 ms stall */
+        d2 = redraw_tick_advance(due, now, 50);
+        CHECK(d2 == 1650, "a stall must resync to now + period (%u)", d2);
+        CHECK(redraw_tick_wait(0xFFFFFFF0u, 0xFFFFFFE0u) == 16, "wait across the wrap");
+    }
+    return failures_in_pass - before;
+}
+
+static void s290_mutant(const char *name, s290_mut_t m)
+{
+    expect_failures = true;
+    int caught = s290_checks(m, false);
+    expect_failures = false;
+    checks_run++;
+    if (caught == 0) {
+        checks_failed++;
+        printf("  FAIL: stage-290 mutant '%s' was NOT caught\n", name);
+    } else {
+        printf("  caught mutant: %-28s (%d assertions failed)\n", name, caught);
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════
  * Mutant pass — every check above is re-run with a broken gate, and the
  * test fails if the checks do NOT notice.
  * ═══════════════════════════════════════════════════════════════════ */
@@ -517,6 +645,7 @@ static int run_all_checks(bool verbose)
     check_screen_entry_always_draws(verbose);
     check_siggen_clamped_presses(verbose);
     check_frame_counter_wrap(verbose);
+    s290_checks(S290_REAL, verbose);
     return failures_in_pass - before;
 }
 
@@ -568,6 +697,9 @@ int main(void)
                  &live, false, true);
     check_mutant("draws only on state change", GATE_MUT_NEVER_IDLE,
                  &trace, true, false);
+    s290_mutant("capture counts in STOP", S290_MUT_CAPTURE_IN_STOP);
+    s290_mutant("no tick after the popup", S290_MUT_NO_POPUP_TAIL);
+    s290_mutant("no gate in STOP / fixed wait", S290_MUT_NO_STOP_GATE);
 
     /* And prove the harness itself can fail: run the full check set
      * against the "no gating at all" gate by short-circuiting the new

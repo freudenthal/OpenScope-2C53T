@@ -5,6 +5,16 @@
  *
  * All functionality is behind FEATURE_SCREENSHOT to avoid allocating
  * 150KB of shadow framebuffer on memory-constrained builds.
+ *
+ * NOT USED, AND IT CANNOT INITIALIZE (stage-290, review 2026-11-23 §33).
+ * It needs SHMEM_NEED_SCREENSHOT = 153,600 B of the shared pool, and the
+ * pool is SHMEM_POOL_SIZE = 102,400 B, so screenshot_init() would always
+ * fail. No build target defines FEATURE_SCREENSHOT, so every image holds
+ * the stubs only, and no firmware source calls it.
+ * tests/test_config_screenshot.c calls screenshot_init(), but no make
+ * target and no run_tests.py entry builds that test. The screenshots the
+ * host takes come from `screen dumpbin`, which reads the 4-bit LCD shadow
+ * in drivers/lcd.c: a different buffer.
  */
 
 #include "screenshot.h"

@@ -176,4 +176,61 @@ static inline redraw_action_t redraw_gate_step(redraw_gate_t *g,
     return action;
 }
 
+/* ═══════════════════════════════════════════════════════════════════
+ * Scope query inputs in RUN and in STOP (stage-290, G-170)
+ *
+ * Until stage-290 main.c ran the scope gate only while `running`: in STOP
+ * nothing repainted from the periodic path, so a host STOP never drew the
+ * STOP badge, a popup never expired (its countdown steps once per draw)
+ * and settings made in STOP never reached the labels. The gate now runs in
+ * STOP too, with these inputs:
+ *   - a new capture counts only while running (STOP reads nothing,
+ *     stage-082; the held record does not change);
+ *   - a live popup counts as new data (as before: it keeps the countdown
+ *     on wall time), and so does the tick just after it ended, so the band
+ *     under the box is repainted at once and not on the next heartbeat;
+ *   - nothing animates in STOP (the held trace is the record).
+ * ═══════════════════════════════════════════════════════════════════ */
+
+static inline bool redraw_scope_new_data(bool running, bool new_capture,
+                                         bool popup_now, bool popup_prev)
+{
+    return (running && new_capture) || popup_now || popup_prev;
+}
+
+static inline bool redraw_scope_animating(bool running, bool acq_ready,
+                                          bool persist, bool xy)
+{
+    return running && (!acq_ready || persist || xy);
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * Wall-time display tick (stage-290, P-14; after fork commit 39429971)
+ *
+ * The loop used to wait a full 50 ms in xQueueReceive AFTER each pass, so
+ * a pass that cost T ran every T + 50 ms. Now a tick is 50 ms of wall
+ * time: the wait is what is left of the tick (at least 1 RTOS tick, so the
+ * idle task still runs). A queue command that wakes the loop early does
+ * not move the tick. A pass longer than the period starts the next one at
+ * once; more than one period late, the tick resyncs to now (no catch-up
+ * burst). Times are RTOS ticks; the arithmetic is wrap-safe.
+ * ═══════════════════════════════════════════════════════════════════ */
+
+static inline uint32_t redraw_tick_wait(uint32_t due, uint32_t now)
+{
+    const int32_t left = (int32_t)(due - now);
+    return left > 1 ? (uint32_t)left : 1u;
+}
+
+static inline uint32_t redraw_tick_advance(uint32_t due, uint32_t now,
+                                           uint32_t period)
+{
+    if ((int32_t)(now - due) < 0)
+        return due;                 /* woken early by a command: same tick */
+    due += period;
+    if ((int32_t)(now - due) >= 0)
+        due = now + period;         /* a whole period late: resync */
+    return due;
+}
+
 #endif /* REDRAW_GATE_H */

@@ -884,7 +884,22 @@ static void handle_set_mode(const esp_packet_t *pkt)
         esp_comm_send_nak(ESP_ERR_BAD_ARG);
         return;
     }
-    ctrl_reply(control_ops->set_mode(pkt->payload[0]));
+    esp_ctrl_result_t r = control_ops->set_mode(pkt->payload[0]);
+    if (r == ESP_CTRL_NOT_READY && control_ops->get_state) {
+        /* stage-300 (U-7 a): the mode changes one MENU press at a time, so a
+         * press that does not land can leave the unit in a mode between the
+         * start and the target. NOT_READY then carries the mode reached (old
+         * hosts read only byte 0). */
+        esp_scope_state_t st;
+        uint8_t nak[2];
+        memset(&st, 0, sizeof(st));
+        control_ops->get_state(&st);
+        nak[0] = ESP_ERR_NOT_READY;
+        nak[1] = st.mode;
+        esp_comm_send_response(ESP_RSP_NAK, nak, 2);
+        return;
+    }
+    ctrl_reply(r);
 }
 
 static void handle_set_timebase(const esp_packet_t *pkt)

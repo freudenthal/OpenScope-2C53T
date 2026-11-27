@@ -540,7 +540,9 @@ typedef enum {
 
 /* All members may be NULL: the matching command then answers UNSUPPORTED.
  * Arguments are already range-checked. A provider must change nothing when
- * it returns anything but ESP_CTRL_OK. */
+ * it returns anything but ESP_CTRL_OK. One exception (stage-300): set_mode
+ * may stop between modes on ESP_CTRL_NOT_READY; the NAK then carries the
+ * mode get_state reports. */
 typedef struct {
     void              (*get_state)(esp_scope_state_t *out);
     esp_ctrl_result_t (*set_mode)(uint8_t mode);

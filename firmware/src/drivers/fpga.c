@@ -3721,6 +3721,22 @@ static uint8_t fpga_acq_cfg_report(uint8_t forced, uint32_t extra_fill_ms)
     return k;
 }
 
+/* stage-300: the Single re-arm request count (fpga.h). Written by the USB
+ * and input tasks, read by the acquisition task, compared, never reset. */
+static volatile uint32_t scope_single_rearm_seq;
+
+void fpga_single_rearm(void)
+{
+    taskENTER_CRITICAL();
+    scope_single_rearm_seq++;
+    taskEXIT_CRITICAL();
+}
+
+uint32_t fpga_single_rearm_seq(void)
+{
+    return scope_single_rearm_seq;
+}
+
 bool fpga_acq_window_open(void)
 {
     bool open;
@@ -4138,7 +4154,7 @@ static void fpga_warmtest_acq_task(void *pv)
      * capture that has not yet been consumed; when it is false in
      * NORMAL/SINGLE we do a PRIMING read (staging only, never published) to
      * start one. single_done implements SINGLE: one triggered record, then
-     * hold until the mode is re-selected. */
+     * hold until the mode is re-selected or a re-arm is asked (stage-300). */
     bool capture_in_flight = false;
     bool single_done = false;
     uint32_t last_handover_tick = 0;   /* EXP-54: tick of the last PC0-strobed read */
@@ -4147,6 +4163,7 @@ static void fpga_warmtest_acq_task(void *pv)
     uint32_t polls_since_handover = 0;
     trigger_mode_t last_mode = TRIG_AUTO;
     bool stopped = false;              /* stage-082: STOP holds the record */
+    uint32_t rearm_seen = scope_single_rearm_seq;   /* stage-300 */
     for (;;) {
         if (!fpga.initialized || fpga.bus_released) {
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -4238,9 +4255,32 @@ static void fpga_warmtest_acq_task(void *pv)
         const scope_state_t *ss_acq = scope_state_get();
         bool auto_mode = (ss_acq == NULL) || (ss_acq->trigger.mode == TRIG_AUTO);
         trigger_mode_t mode_now = (ss_acq == NULL) ? TRIG_AUTO : ss_acq->trigger.mode;
-        if (mode_now != last_mode) {           /* re-selecting SINGLE re-arms it */
-            single_done = false;
-            last_mode = mode_now;
+        /* stage-300 (A-7): Single re-arm. Before, only a mode change ended
+         * the hold (Single twice, or RUN in Single, gave no new record) and
+         * the first record after it was committed at once, although the FPGA
+         * may hold one from before the request. Now a request (the count)
+         * re-arms too, and every re-arm, and every change that ends a Single
+         * hold, opens a RUN window: the first record kept is taken after it. */
+        {
+            bool rearm = false;
+            if (mode_now != last_mode) {       /* re-selecting SINGLE re-arms it */
+                rearm = (mode_now == TRIG_SINGLE) || (last_mode == TRIG_SINGLE && single_done);
+                single_done = false;
+                last_mode = mode_now;
+            }
+            const uint32_t rearm_now = scope_single_rearm_seq;
+            if (rearm_now != rearm_seen) {
+                rearm_seen = rearm_now;
+                if (mode_now == TRIG_SINGLE) {
+                    rearm = true;
+                    single_done = false;
+                }
+            }
+            if (rearm) {
+                fpga.acq_single_rearms++;
+                (void)fpga_acq_cfg_report(ACQ_CHG_RUN,
+                                          acq_cfg_fill_ms(scope_timebase_sample_rate(acq_pub_rate_idx)));
+            }
         }
         if (acq_reprime_req) {                 /* a change: read at once, judge by the window */
             acq_reprime_req = false;

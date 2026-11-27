@@ -389,6 +389,7 @@ typedef struct {
     volatile uint32_t acq_stop_stale_dropped; /* stage-082; stage-240: strobed reads dropped in a RUN window */
     volatile uint32_t acq_reprime_stale_dropped; /* stage-091; stage-240: strobed reads dropped in a change window */
     volatile uint32_t acq_window_roll_dropped; /* stage-240: AUTO roll reads dropped in a change window (A-1) */
+    volatile uint32_t acq_single_rearms;   /* stage-300: Single re-arms done by the acq task (request or mode change) */
     volatile uint32_t pc0_edges;           /* PC0 (data-ready) falling edges via EXINT0.
                                             * One per fresh ready event — the instrument
                                             * for engine cycle rate per trigger regime,
@@ -1176,6 +1177,13 @@ uint8_t  fpga_acq_record_vdiv(uint8_t ch);
 /* stage-240: is a record-validity window open now (src/dsp/acq_cfg.h)? While
  * it is, the acquisition task publishes no record. */
 bool     fpga_acq_window_open(void);
+/* stage-300 (A-7): ask for one new Single record. The host SET_TRIGGER with
+ * mode Single, the host RUN and the OK key RUN call it; the acquisition task
+ * sees the count move and, in trigger Single, ends the hold and opens a RUN
+ * window, so the first record it keeps is one taken after the request. Safe
+ * from any task. fpga_single_rearm_seq() is the count (for status). */
+void     fpga_single_rearm(void);
+uint32_t fpga_single_rearm_seq(void);
 /* true when this build creates the meter-waveform sampler task ("mtr_wave").
  * The coldtrace family does not, so its meter screen must not wait for
  * samples that never come (2026-09-30). */

@@ -1089,6 +1089,8 @@ static void cmd_status(void)
         fpga.acq_hdr_ch1[0], fpga.acq_hdr_ch1[1], fpga.acq_hdr_ch1[2],
         fpga.acq_hdr_ch2[0], fpga.acq_hdr_ch2[1], fpga.acq_hdr_ch2[2]
     );
+    usb_debug_printf("acq single: re-arms %lu, asked %lu\r\n",          /* stage-300 */
+                     (unsigned long)fpga.acq_single_rearms, (unsigned long)fpga_single_rearm_seq());
     usb_debug_printf("acq park: resumes by a non-holder refused %lu\r\n",
                      (unsigned long)fpga_acq_resume_refused_get());   /* stage-230 */
     usb_debug_printf("acq seam: by level crossings %lu, none found %lu\r\n",
@@ -9365,17 +9367,23 @@ static esp_ctrl_result_t remote_set_trigger(uint8_t mode, uint8_t edge, uint8_t 
     ss->trigger.edge   = (trigger_edge_t)edge;
     ss->trigger.source = (trigger_source_t)source;
     ss->trigger.mode   = (trigger_mode_t)mode;
+    if (mode == (uint8_t)TRIG_SINGLE)
+        fpga_single_rearm();            /* stage-300: every SET_TRIGGER Single takes one new record */
     return ESP_CTRL_OK;
 }
 
 /* The RUN/STOP key (OK in scope mode) is scope_toggle_running() plus a
  * popup. Same here, as an absolute value. Since stage-082 the acquisition
- * task reads the field: STOP reads no new record. */
+ * task reads the field: STOP reads no new record. stage-300: RUN also asks
+ * for a Single re-arm (in trigger Single it takes one new record; in Auto
+ * and Normal the acquisition task ignores it). */
 static esp_ctrl_result_t remote_run_stop(bool running)
 {
     scope_state_t *ss = scope_state_get();
     bool changed = (ss->running != running);
     ss->running = running;
+    if (running)
+        fpga_single_rearm();
     if (changed)
         scope_show_popup(running ? "RUN" : "STOP");
     return ESP_CTRL_OK;

@@ -895,6 +895,27 @@ class TestControlSurface(unittest.TestCase):
         self.assertEqual((s.timebase_code, s.ch[1].vdiv_idx, s.trig_mode_name, s.trig_level, s.running, s.mode_name),
                          (0x14, 7, "single", -55, False, "meter"))
 
+    def test_set_mode_that_stops_half_way_reports_the_mode_reached(self):
+        # stage-300 (U-7 a): the unit moved scope -> siggen, then a MENU press did not land
+        dev = ctl_device()
+        L = dev.link.L
+        self.assertEqual(dev.set_mode("meter"), 1)                 # OK: the mode in force
+        L.shim_set_scope_state(2, 1, 0x10, 0x10, 2, 12490, 0, 0, 0, 0, 0x5A)
+        L.shim_set_ctrl_result(1)                                  # NOT_READY
+        with self.assertRaises(Nak) as cm:
+            dev.set_mode("settings")
+        self.assertEqual((proto.ERRORS[cm.exception.code], cm.exception.mode_reached, cm.exception.data),
+                         ("NOT_READY", 2, b"\x02"))
+        self.assertIn("stopped in siggen mode", str(cm.exception))
+        code, out, err = run_cli(dev, ["set", "mode", "settings"])
+        self.assertEqual(code, 2)
+        self.assertIn("stopped in siggen mode", err)
+        self.assertIn("presses before it acted", err)
+        with self.assertRaises(Nak) as cm:                         # other sets: one byte, no mode
+            dev.set_timebase(0x10)
+        self.assertIsNone(cm.exception.mode_reached)
+        self.assertEqual(cm.exception.data, b"")
+
     def test_bad_field_is_bad_arg_and_the_provider_is_not_called(self):
         dev = ctl_device()
         L = dev.link.L

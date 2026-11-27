@@ -1254,6 +1254,9 @@ NAK_HINTS = {
 }
 # A hint that depends on the command (looked up before NAK_HINTS).
 NAK_HINTS_BY_CMD = {
+    (CMD_SET_MODE, "NOT_READY"):
+        "a MENU press did not land in 0.8 s; the presses before it acted, so the unit may be "
+        "in another mode now (`openscope status`); try again",
     (CMD_SET_METER_MODE, "UNSUPPORTED_IN_MODE"):
         "the unit is not in meter mode (`openscope set mode meter` first); nothing changed",
     (CMD_SET_SIGGEN, "UNSUPPORTED_IN_MODE"):

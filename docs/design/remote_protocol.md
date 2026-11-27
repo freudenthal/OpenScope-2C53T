@@ -221,12 +221,12 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | `0x21` | `GET_METER` | — | one-shot meter reading |
 | `0x22` | `GET_WAVEFORM` | `u8 channel_mask` | bit0 = CH1, bit1 = CH2 |
 | `0x23` | `GET_SCOPE_STATE` | — | full `scope_state_t` snapshot |
-| `0x24` | `SET_MODE` | `u8 device_mode` | 0=scope 1=meter 2=siggen 3=settings |
+| `0x24` | `SET_MODE` | `u8 device_mode` | 0=scope 1=meter 2=siggen 3=settings. The unit changes mode by injected MENU presses, one at a time. If a press does not land in 0.8 s: `NAK NOT_READY` + `u8 mode_reached` (stage-300; the presses before it acted, so the unit can be between the start and the target; older firmware sent the code only) |
 | `0x25` | `SET_TIMEBASE` | `u8 index` | index into `timebase_table[]`, 0..20 |
 | `0x26` | `SET_VDIV` | `u8 channel`, `u8 index` | index into `vdiv_table[]`, 0..9 |
-| `0x27` | `SET_TRIGGER` | `u8 mode`, `u8 edge`, `u8 source`, `i16 level` | mirrors `trigger_state_t` |
+| `0x27` | `SET_TRIGGER` | `u8 mode`, `u8 edge`, `u8 source`, `i16 level` | mirrors `trigger_state_t`. Mode Single (2): every request re-arms one new record, also when the unit is already in Single (stage-300); the first record kept is taken after the request |
 | `0x28` | `SET_METER_MODE` | `u8 function` | 0..10 (`meter_modes[]` order, §9.3); `BAD_ARG` for 11 and up or a function not usable on this image, `UNSUPPORTED_IN_MODE` outside meter mode (nothing changes). ACK = queued; METER_FRAME `submode` shows the function in force |
-| `0x29` | `RUN_STOP` | `u8 running` | mirrors `scope_state.running` |
+| `0x29` | `RUN_STOP` | `u8 running` | mirrors `scope_state.running`. STOP holds the record. RUN (1) in trigger Single re-arms one new record, also when already running (stage-300); before it RUN in Single did nothing to the held record |
 | `0x2A` | `GET_DESCRIPTION` | — | the unit's tables in one reply (`DESCRIPTION`, §9.1) |
 | `0x2B` | `SET_PROBE` | `u8 channel`, `u8 factor` | channel 1\|2, factor 1\|10; `BAD_ARG` otherwise (§9.1) |
 | `0x2C` | `GET_SIGGEN` | — | the generator (`SIGGEN_STATE`, §9.4) |
@@ -237,7 +237,7 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | Code | Name | Payload |
 |---|---|---|
 | `0x81` | `ACK` | — (exists) |
-| `0x82` | `NAK` | `u8 error_code` (exists) |
+| `0x82` | `NAK` | `u8 error_code` (exists); `SET_MODE` `NOT_READY` adds `u8 mode_reached` (stage-300) |
 | `0x83` | `DATA` | command-specific (exists) |
 | `0x85` | `STATUS` | `device_status_t` (exists) |
 | `0x90` | `METER_FRAME` | see §3.5 |

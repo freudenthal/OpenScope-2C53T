@@ -22,9 +22,24 @@ class DeviceError(Exception):
 
 
 class Nak(DeviceError):
-    def __init__(self, cmd: int, code: int):
-        self.cmd, self.code = cmd, code
-        super().__init__(f"device refused 0x{cmd:02X}: {proto.ERRORS.get(code, hex(code))}")
+    """The device refused a request. `data` is the NAK payload after the error code
+    (empty on most NAKs). `mode_reached` (stage-300): for a SET_MODE that answered
+    NOT_READY, the device mode the unit stopped in (the MENU presses before the one
+    that did not land have acted); None otherwise, also from firmware before
+    stage-300, which sent the code only."""
+
+    def __init__(self, cmd: int, code: int, data: bytes = b""):
+        self.cmd, self.code, self.data = cmd, code, bytes(data)
+        msg = f"device refused 0x{cmd:02X}: {proto.ERRORS.get(code, hex(code))}"
+        if self.mode_reached is not None:
+            msg += f" (stopped in {proto.MODES.get(self.mode_reached, self.mode_reached)} mode)"
+        super().__init__(msg)
+
+    @property
+    def mode_reached(self) -> Optional[int]:
+        if self.cmd == proto.CMD_SET_MODE and proto.ERRORS.get(self.code) == "NOT_READY" and self.data:
+            return self.data[0]
+        return None
 
 
 class Timeout(DeviceError):
@@ -265,7 +280,7 @@ class Device:
                 continue
             for f in self.decoder.feed(chunk):
                 if f.cmd == proto.RSP_NAK:
-                    raise Nak(cmd, f.payload[0] if f.payload else 0xFF)
+                    raise Nak(cmd, f.payload[0] if f.payload else 0xFF, f.payload[1:])
                 if f.cmd in wanted:
                     got.append(f)
                     if len(got) == count:
@@ -331,8 +346,13 @@ class Device:
         finally:
             self.timeout = old
 
-    def set_mode(self, mode) -> None:
+    def set_mode(self, mode) -> int:
+        """Device mode by injected MENU presses; returns the mode id now in force.
+        A press that does not land raises Nak NOT_READY; from stage-300 firmware its
+        `mode_reached` says where the unit stopped (it may have moved)."""
+        target = proto.mode_id(mode)
         self._request_slow(proto.CMD_SET_MODE, proto.payload_set_mode(mode), self.MODE_TIMEOUT_S)
+        return target
 
     def set_timebase(self, code: int) -> None:
         """reg 0x01 code 0x00..0x14; ACK means the FPGA runs at it."""

@@ -1066,6 +1066,8 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
                 scope_show_popup("MASK: RESUME");
             } else {
                 scope_toggle_running(ss);
+                if (ss->running)
+                    fpga_single_rearm();    /* stage-300: RUN in Single takes one new record */
                 scope_show_popup(ss->running ? "RUN" : "STOP");
             }
             send_cmd(dq, cmd);

@@ -1439,6 +1439,13 @@ static void test_sets_reply_mapping(void)
     CHECK(nak_is(request(ESP_CMD_SET_TIMEBASE, &tb, 1, pl, &n), pl, ESP_ERR_NOT_READY), "NOT_READY -> NAK NOT_READY");
     CHECK(nak_is(request(ESP_CMD_RUN_STOP, &one, 1, pl, &n), pl, ESP_ERR_NOT_READY), "run_stop NOT_READY -> NAK");
     CHECK(nak_is(request(ESP_CMD_SET_MODE, &one, 1, pl, &n), pl, ESP_ERR_NOT_READY), "set_mode NOT_READY -> NAK");
+    /* stage-300 (U-7 a): a SET_MODE that stops between modes says where it stopped */
+    fake_state.mode = 2;
+    CHECK(request(ESP_CMD_SET_MODE, &one, 1, pl, &n) == ESP_RSP_NAK && n == 2 &&
+          pl[0] == ESP_ERR_NOT_READY && pl[1] == 2, "set_mode NOT_READY carries the mode reached");
+    CHECK(nak_is(request(ESP_CMD_SET_TIMEBASE, &tb, 1, pl, &n), pl, ESP_ERR_NOT_READY) && n == 1,
+          "other sets: NOT_READY stays one byte");
+    fake_state.mode = 0;
     set_result = ESP_CTRL_WRONG_MODE;
     CHECK(nak_is(request(ESP_CMD_RUN_STOP, &one, 1, pl, &n), pl, ESP_ERR_UNSUPPORTED_IN_MODE),
           "WRONG_MODE -> NAK 0x0C");

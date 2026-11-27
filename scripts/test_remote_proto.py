@@ -62,6 +62,16 @@ class Mutation:
 
 MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
+        name="SET_MODE NOT_READY without the mode reached (stage-300)",
+        old="    if (r == ESP_CTRL_NOT_READY && control_ops->get_state) {",
+        new="    if (0) {",
+    ),
+    Mutation(
+        name="SET_MODE NOT_READY reports the target, not the mode reached (stage-300)",
+        old="        nak[1] = st.mode;",
+        new="        nak[1] = pkt->payload[0];",
+    ),
+    Mutation(
         name="bad checksum dropped silently instead of NAKed",
         old="case RX_BAD_CHECKSUM: esp_comm_send_nak(ESP_ERR_BAD_CHECKSUM); break;",
         new="case RX_BAD_CHECKSUM: break;",

@@ -362,11 +362,26 @@ static void test_slot_check(void)
     stage(1, img, SZ, "re-stage over FWC1");
     CHECK(fw_loader_slot_size(1) == SZ, "re-stage must leave FWC1 with the size");
 
-    /* 7. A bigger image over FWC1: bytes past the old erase span must be 0xFF. */
+    /* 7. Stage-332 (G-450): a bigger image over our FWC1. A byte of an old,
+     *    larger staging past the last manifest's span lies in the new span:
+     *    the slot is ours, and the staging overwrites the byte. */
     fw_loader_test_w25q[SLOT_B_IDX + erase_end + 0x10u] = 0x55;
-    expect_refused(SLOT_B_IDX, 1, BIG, erase_end + 0x10u, "foreign byte past an old FWC1 image");
-    fw_loader_test_w25q[SLOT_B_IDX + erase_end + 0x10u] = 0xFF;
-    stage(1, img, BIG, "bigger image over FWC1, blank tail");
+    stage(1, img, BIG, "bigger image over FWC1, old tail in the new span");
+    CHECK(fw_loader_test_w25q[SLOT_B_IDX + erase_end + 0x10u] == img[erase_end + 0x10u - 4096u],
+          "the old tail byte must be overwritten by the staging");
+    CHECK(fw_loader_slot_size(1) == BIG, "the bigger staging must leave FWC1 with its size");
+
+    /* 7b. Nothing past the new span is erased: a smaller image over FWC1
+     *     leaves a byte past its span (inside the old BIG span) alone. */
+    fw_loader_test_w25q[SLOT_B_IDX + erase_end + 0x20u] = 0x66;
+    stage(1, img, SZ, "smaller image over FWC1");
+    CHECK(fw_loader_test_w25q[SLOT_B_IDX + erase_end + 0x20u] == 0x66,
+          "byte past the new span survives a staging over FWC1");
+
+    /* 7c. FWC1 magic with an impossible size is not ours. */
+    blank_slot(SLOT_A_IDX);
+    memcpy(&fw_loader_test_w25q[SLOT_A_IDX], "FWC1\x01\x00\x00\x00", 8);
+    expect_refused(SLOT_A_IDX, 0, SZ, 0u, "FWC1 with size 1");
 
     /* 8. A FWCP marker with an impossible size is not ours. */
     blank_slot(SLOT_A_IDX);

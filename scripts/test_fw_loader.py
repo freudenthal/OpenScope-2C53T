@@ -76,12 +76,12 @@ MUTATIONS: tuple[Mutation, ...] = (
         new="                fwl_dirty_off = off + i;\n                return FWL_SLOT_OURS;\n",
         expect_fail=("foreign byte in data span: begin must refuse",
                      "FAT boot sector at slot base: begin must refuse",
-                     "foreign byte past an old FWC1 image: begin must refuse"),
+                     "FWC1 with size 1: begin must refuse"),
     ),
     Mutation(
         name="erase span rounded up to the last erased sector",
         old="    uint32_t end = fwl_sector_roundup(FWL_DATA_OFF + size);\n",
-        new="    uint32_t end = FWL_DATA_OFF + size;\n",
+        new="    uint32_t end = FWL_DATA_OFF + size; (void)fwl_sector_roundup;\n",
         expect_fail=("byte in the last erased sector: begin must refuse",),
     ),
     Mutation(
@@ -105,16 +105,20 @@ MUTATIONS: tuple[Mutation, ...] = (
         expect_fail=("begin with no data must change nothing",),
     ),
     Mutation(
-        name="tail check past an old image",
-        old="        off = fwl_sector_roundup(FWL_DATA_OFF + m.size);\n",
-        new="        off = end;\n",
-        expect_fail=("foreign byte past an old FWC1 image: begin must refuse",),
+        name="own-slot rule made unconditional",
+        old="    if (fwl_w25q_read(base, (uint8_t *)&m, sizeof(m)) != 0) {\n"
+            "        return FWL_SLOT_IOERR;\n    }\n",
+        new="    if (fwl_w25q_read(base, (uint8_t *)&m, sizeof(m)) != 0) {\n"
+            "        return FWL_SLOT_IOERR;\n    }\n    return FWL_SLOT_OURS; /* mutant */\n",
+        expect_fail=("foreign byte in data span: begin must refuse",
+                     "FAT boot sector at slot base: begin must refuse"),
     ),
     Mutation(
         name="manifest size check in the slot check",
         old="        fwl_manifest_size_ok(m.size)) {\n",
         new="        1) {\n",
-        expect_fail=("FWCP with size 1: begin must refuse",),
+        expect_fail=("FWCP with size 1: begin must refuse",
+                     "FWC1 with size 1: begin must refuse"),
     ),
 )
 

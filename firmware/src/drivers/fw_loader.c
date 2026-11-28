@@ -218,10 +218,12 @@ typedef enum {
     FWL_SLOT_IOERR,
 } fwl_slot_verdict_t;
 
-/* Stage-167 slot check (fw_loader.h). The staging that follows erases every
- * sector from the slot base up to the sector that holds the image's last
- * byte. Each byte in that span must be ours: inside the span an earlier
- * staging of ours erased (FWC1 or FWCP marker, its size), or 0xFF. */
+/* Slot check (fw_loader.h). The staging that follows erases every sector
+ * from the slot base up to the sector that holds the image's last byte.
+ * Stage-332 (G-450): when sector 0 holds our FWC1 manifest or FWCP marker
+ * with a plausible size, the whole slot is ours, an old tail of an earlier,
+ * larger staging included; the staging erases the new span and nothing past
+ * it. Otherwise (stage-167) every byte of that span must read 0xFF. */
 static fwl_slot_verdict_t fwl_slot_check(uint8_t slot, uint32_t size)
 {
     fwl_manifest_t m;
@@ -235,7 +237,7 @@ static fwl_slot_verdict_t fwl_slot_check(uint8_t slot, uint32_t size)
     }
     if ((m.magic == FWL_MANIFEST_MAGIC || m.magic == FWL_STAGING_MAGIC) &&
         fwl_manifest_size_ok(m.size)) {
-        off = fwl_sector_roundup(FWL_DATA_OFF + m.size);
+        return FWL_SLOT_OURS;
     }
     while (off < end) {
         uint32_t n = end - off;
@@ -625,20 +627,16 @@ RF static void fwl_ram_install(uint32_t src, uint32_t size)
     }
 
     for (uint32_t addr = FWL_APP_BASE; addr < end; addr += FWL_PAGE_SIZE) {
-        /* Feed the FWDGT (cmd register, reload key). Non-guest builds arm
-         * the watchdog with a hard 3.0 s timeout (main.c gates
-         * watchdog_init() on #ifndef GUEST_BUILD; watchdog.c sets the
-         * period), normally fed by the 500 ms health task — which died
-         * with `cpsid i` above. The install is 10-20 s, so without a feed
+        /* Feed the FWDGT (cmd register, reload key). The shipping
+         * guest-coldtrace arms it (OPENSCOPE_WATCHDOG, main.c gate around
+         * watchdog_init(); WATCHDOG_TIMEOUT_MS = 8 s), as does every
+         * non-guest build. The 500 ms health task that feeds it died with
+         * `cpsid i` above, and the install takes 10-20 s, so without a feed
          * the dog fires mid-erase and, the vector page going first, resets
-         * into an unbootable slot. One feed per 2 KB page keeps us far
-         * under 3 s. RAM-safe: a single volatile MMIO store, no flash, no
-         * libcalls; feeding a never-armed FWDGT is a no-op, so guest
-         * builds lose nothing. Found by DavidClawson in review. No bench
-         * has seen the failure yet, and per the guard above none could
-         * have: every guest/coldtrace flavour defines GUEST_BUILD, and the
-         * 2C23T port arms no watchdog at all — only a plain-linked build
-         * (0x08004000, HID bootloader) actually arms the dog this feeds. */
+         * into an unbootable slot. One feed per 2 KB page keeps us far under
+         * the timeout. RAM-safe: a single volatile MMIO store, no flash, no
+         * libcalls; feeding a never-armed FWDGT is a no-op. Found by
+         * DavidClawson in review. */
         *(volatile uint32_t *)0x40003000u = 0x0000AAAAu;
 
         uint8_t bank1 = addr >= 0x08080000u;

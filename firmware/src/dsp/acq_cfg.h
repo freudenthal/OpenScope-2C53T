@@ -116,4 +116,29 @@ acq_pub_t acq_win_publish(acq_win_t *w, uint32_t gen_at_read, uint32_t read_ms, 
 /* Is a full window open at now_ms (for status). */
 bool      acq_win_full_open(const acq_win_t *w, uint32_t now_ms);
 
+/* stage-320 (G-530): the AUTO free-run budget. AUTO shows the rolling buffer
+ * once no usable record has come for a whole budget. Live (EXP-72, default):
+ * counted from the first poll after the last handover whose record counted
+ * (origin + post_edge); not live: from the last commit. A strobed record that
+ * the MCU edge filter drops does NOT restart the budget: before stage-320 it
+ * did, and a slow square on the trigger channel (the capture loop locks to
+ * its phase, so every record has the other edge) gave a handover every
+ * ~385 ms against a 476 ms budget at 0x10, and AUTO showed nothing. */
+typedef struct {
+    uint32_t origin_ms;             /* handover whose record counted */
+    uint32_t prev_origin_ms;        /* origin before the last handover */
+    uint32_t last_commit_ms;
+} acq_auto_t;
+
+/* A read strobed PC0 (or it was the first read after a prime) at read_ms. */
+void acq_auto_handover(acq_auto_t *a, uint32_t read_ms);
+/* The edge filter dropped the record of the last handover: the budget runs
+ * on from the handover before it. */
+void acq_auto_edge_dropped(acq_auto_t *a);
+/* A record was committed at read_ms. */
+void acq_auto_commit(acq_auto_t *a, uint32_t read_ms);
+/* Has the budget run out for a roll read that ended at read_ms. */
+bool acq_auto_budget_up(const acq_auto_t *a, bool live, uint32_t read_ms,
+                        uint32_t post_edge_ms, uint32_t budget_ms);
+
 #endif /* ACQ_CFG_H */

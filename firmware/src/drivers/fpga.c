@@ -4159,7 +4159,7 @@ static void fpga_warmtest_acq_task(void *pv)
     bool single_done = false;
     uint32_t last_handover_tick = 0;   /* EXP-54: tick of the last PC0-strobed read */
     uint32_t last_read_tick = 0;
-    uint32_t last_commit_tick = 0;
+    acq_auto_t auto_bud = { 0u, 0u, 0u };   /* stage-320 (G-530): the AUTO free-run budget */
     uint32_t polls_since_handover = 0;
     trigger_mode_t last_mode = TRIG_AUTO;
     bool stopped = false;              /* stage-082: STOP holds the record */
@@ -4385,6 +4385,7 @@ static void fpga_warmtest_acq_task(void *pv)
                 acq_holdlog_n++;
             }
             last_handover_tick = last_read_tick;
+            acq_auto_handover(&auto_bud, last_read_tick);
             fpga.acq_polls_last = polls_since_handover;
             polls_since_handover = 0;
         } else {
@@ -4397,11 +4398,11 @@ static void fpga_warmtest_acq_task(void *pv)
                 continue;
             }
             /* stage-250 (A-5): live budget from the first poll after the
-             * handover, so a slow code's own fill does not spend it. */
-            uint32_t since = acq_auto_live
-                ? (last_read_tick - (last_handover_tick + fpga_acq_post_edge_get()))
-                : (last_read_tick - last_commit_tick);
-            bool budget_up = (int32_t)since >= (int32_t)fpga_acq_auto_wait_get();
+             * handover, so a slow code's own fill does not spend it.
+             * stage-320 (G-530): from the last handover whose record the
+             * edge filter did not drop (acq_cfg.h). */
+            bool budget_up = acq_auto_budget_up(&auto_bud, acq_auto_live, last_read_tick,
+                                                fpga_acq_post_edge_get(), fpga_acq_auto_wait_get());
             if (!(auto_mode && (budget_up || first_read))) {
                 /* NORMAL/SINGLE (or AUTO inside its budget): the rolling
                  * buffer is not a record. Hold the last trace, poll again. */
@@ -4446,6 +4447,10 @@ static void fpga_warmtest_acq_task(void *pv)
                 fpga.acq_edge_unknown++;
             } else if ((ec == TRIG_EDGE_CLASS_RISING) != want_rising) {
                 fpga.acq_edge_dropped++;
+                /* stage-320 (G-530): the record does not restart the AUTO
+                 * budget. Before, a slow square whose every record had the
+                 * other edge kept AUTO from ever showing the roll. */
+                acq_auto_edge_dropped(&auto_bud);
                 continue;
             } else {
                 fpga.acq_edge_kept++;
@@ -4483,7 +4488,7 @@ static void fpga_warmtest_acq_task(void *pv)
              * from the published buffers, in the only task that writes them. */
             scope_mask_on_commit(fpga.ch1_buf, fpga.ch2_buf, triggered,
                                  acq_stage_ordered, fpga_acq_frame_generation());
-            last_commit_tick = last_read_tick;
+            acq_auto_commit(&auto_bud, last_read_tick);
             fpga.spi3_ok_count++;
             fpga.spi3_timeout_count = 0;
             data_ready = true;

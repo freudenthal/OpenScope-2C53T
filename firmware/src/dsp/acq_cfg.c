@@ -126,3 +126,28 @@ bool acq_win_full_open(const acq_win_t *w, uint32_t now_ms)
 {
     return w->open && acq_in_window(now_ms, w->start, w->len);
 }
+
+/* stage-320 (G-530): see acq_cfg.h. */
+void acq_auto_handover(acq_auto_t *a, uint32_t read_ms)
+{
+    a->prev_origin_ms = a->origin_ms;
+    a->origin_ms = read_ms;
+}
+
+void acq_auto_edge_dropped(acq_auto_t *a)
+{
+    a->origin_ms = a->prev_origin_ms;
+}
+
+void acq_auto_commit(acq_auto_t *a, uint32_t read_ms)
+{
+    a->last_commit_ms = read_ms;
+}
+
+bool acq_auto_budget_up(const acq_auto_t *a, bool live, uint32_t read_ms,
+                        uint32_t post_edge_ms, uint32_t budget_ms)
+{
+    uint32_t since = live ? (read_ms - (a->origin_ms + post_edge_ms))
+                          : (read_ms - a->last_commit_ms);
+    return (int32_t)since >= (int32_t)budget_ms;
+}

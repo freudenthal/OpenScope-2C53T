@@ -15,6 +15,9 @@
  * [12] a change during the read drops it
  * [13] a second change extends to the later end, never shortens
  * [14] tick wrap
+ * [15] AUTO budget (stage-320, G-530): every handover dropped by the edge
+ *      filter (phase-locked slow square) still gives free-run records; kept
+ *      handovers give none; quiet input; budget not live; tick wrap
  */
 #include <math.h>
 #include <stdio.h>
@@ -56,6 +59,48 @@ static const char *pub_name(acq_pub_t p)
     return p == ACQ_PUB_OK ? "OK" : p == ACQ_DROP_DURING ? "DURING" :
            p == ACQ_DROP_WINDOW ? "WINDOW" : "LEVEL";
 }
+
+/* [15] The acquisition loop's AUTO timing at 0x10 (unit #1, stage-320 bench):
+ * a handover every 385 ms (kept 0, dropped 626 in 241 s), polls from
+ * handover + 182 ms (fill + 100) every 30 ms, budget 3 x fill + 230 = 476 ms.
+ * Returns the free-run records AUTO committed in total_ms; *kept_n the kept
+ * handover records. keep(i) says whether handover i has the chosen edge. */
+#define A_CYCLE   385u
+#define A_POST    182u
+#define A_BUDGET  476u
+static int auto_sim(uint32_t t0, uint32_t total_ms, bool live, int (*keep)(int), int *kept_n,
+                    uint32_t *first_free)
+{
+    acq_auto_t a;
+    memset(&a, 0, sizeof a);
+    int freerun = 0, kept = 0, i = 0;
+    *first_free = 0u;
+    acq_auto_handover(&a, t0);                  /* the first read after the prime */
+    acq_auto_commit(&a, t0);
+    uint32_t next_hand = t0 + A_CYCLE;
+    uint32_t t = t0 + A_POST;
+    while ((uint32_t)(t - t0) < total_ms) {
+        if ((int32_t)(t - next_hand) >= 0) {    /* this poll strobed */
+            acq_auto_handover(&a, t);
+            if (keep(i++)) { acq_auto_commit(&a, t); kept++; }
+            else           acq_auto_edge_dropped(&a);
+            next_hand = t + A_CYCLE;
+            t += A_POST;
+            continue;
+        }
+        if (acq_auto_budget_up(&a, live, t, A_POST, A_BUDGET)) {
+            acq_auto_commit(&a, t);
+            if (!freerun) *first_free = t - t0;
+            freerun++;
+        }
+        t += 30u;
+    }
+    *kept_n = kept;
+    return freerun;
+}
+static int keep_none(int i)  { (void)i; return 0; }
+static int keep_all(int i)   { (void)i; return 1; }
+static int keep_1_in_80(int i) { return i % 80 == 79; }     /* falling: kept 9 of 760 */
 
 int main(void)
 {
@@ -315,6 +360,41 @@ int main(void)
         acq_win_change(&w, &a, 0u, t0 + 1000u, 0u, POLL);
         CHECK(acq_win_publish(&w, w.gen, t0 + 999u, true) == ACQ_DROP_WINDOW,
               "a read that ended before the change it is judged against: dropped");
+    }
+
+    printf("[15] AUTO budget (G-530)\n");
+    {
+        int kept; uint32_t first;
+        int n = auto_sim(1000u, 10000u, true, keep_none, &kept, &first);
+        CHECK(n > 0 && kept == 0, "every handover dropped: %d free-run records in 10 s (was 0)", n);
+        CHECK(first > 0u && first <= A_POST + A_BUDGET + A_CYCLE,
+              "first free-run record at %u ms (<= post + budget + one cycle = %u)", (unsigned)first,
+              (unsigned)(A_POST + A_BUDGET + A_CYCLE));
+        CHECK(n >= 10, "a moving trace: >= 1 free-run record per second (%d)", n);
+        n = auto_sim(1000u, 10000u, true, keep_all, &kept, &first);
+        CHECK(n == 0 && kept > 20, "every handover kept: only handover records (%d kept, %d free-run)", kept, n);
+        n = auto_sim(1000u, 60000u, true, keep_1_in_80, &kept, &first);
+        CHECK(kept >= 1 && n > 100, "falling-edge case: %d kept and %d free-run between them", kept, n);
+        n = auto_sim(1000u, 10000u, false, keep_none, &kept, &first);
+        CHECK(n > 0, "budget not live (from the last commit): %d free-run records", n);
+        n = auto_sim(0xFFFFF000u, 10000u, true, keep_none, &kept, &first);
+        CHECK(n > 0, "tick wrap: %d free-run records", n);
+
+        acq_auto_t a;
+        memset(&a, 0, sizeof a);
+        acq_auto_handover(&a, 100u);
+        acq_auto_handover(&a, 500u); acq_auto_edge_dropped(&a);
+        acq_auto_handover(&a, 900u); acq_auto_edge_dropped(&a);
+        CHECK(a.origin_ms == 100u, "two drops in a row: the budget runs from the kept handover (100)");
+        CHECK(!acq_auto_budget_up(&a, true, 100u + A_POST + A_BUDGET - 1u, A_POST, A_BUDGET) &&
+              acq_auto_budget_up(&a, true, 100u + A_POST + A_BUDGET, A_POST, A_BUDGET),
+              "live budget ends at origin + post + budget");
+        acq_auto_handover(&a, 1300u);
+        CHECK(!acq_auto_budget_up(&a, true, 1400u, A_POST, A_BUDGET),
+              "a kept handover restarts the budget");
+        acq_auto_commit(&a, 2000u);
+        CHECK(!acq_auto_budget_up(&a, false, 2475u, A_POST, A_BUDGET) &&
+              acq_auto_budget_up(&a, false, 2476u, A_POST, A_BUDGET), "not live: from the last commit");
     }
 
     printf("\n%d checks, %d failed\n", checks, fails);

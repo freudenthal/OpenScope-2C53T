@@ -1,7 +1,8 @@
 /*
  * OpenScope 2C53T - Multimeter UI
  *
- * 11 local sub-modes mapped onto the recovered stock DMM selector families.
+ * 11 local sub-modes mapped onto the recovered stock DMM selector families,
+ * grouped into 6 dial positions for the keys (meter_groups.h).
  * Current ranges and the capacitance/temperature split are local UI policy
  * over shared stock slots until additional stock/runtime evidence proves a
  * narrower hardware selector. uA is intentionally absent from this UI/submode
@@ -24,6 +25,7 @@
 #include "theme.h"
 #include "meter_data.h"
 #include "meter_autoselect.h"
+#include "meter_groups.h"
 #include "softkey.h"
 #include "fuse_table.h"
 #include "fuse_model.h"
@@ -980,12 +982,35 @@ void meter_function_select(uint8_t m)
         meter_function_set(m);
 }
 
+/* Dial positions (meter_groups.h): LEFT/RIGHT and the Function softkey step
+ * between V, Ohm, Cap, mA, A, Temp; UP/DOWN step the variant inside one
+ * (DC/AC, Ohm/Continuity/Diode). Each position remembers the variant it was
+ * left on (RAM only: a reboot starts each one on DC / Resistance). */
+_Static_assert(METER_SUBMODE_COUNT == METER_GROUP_SUBMODE_COUNT,
+               "meter_groups.c must place every meter submode");
+static uint8_t meter_last_variant[METER_GROUP_COUNT];
+
 void meter_function_step(int8_t dir)
 {
-    uint8_t m = meter_submode < METER_SUBMODE_COUNT ? meter_submode : 0;
-    if (dir > 0) m = (uint8_t)((m + 1) % METER_SUBMODE_COUNT);
-    else         m = (m == 0) ? (uint8_t)(METER_SUBMODE_COUNT - 1) : (uint8_t)(m - 1);
+    uint8_t m = meter_group_step(meter_submode, dir, meter_last_variant);
     meter_function_set(m);
+    if (meter_group_variant_count(meter_group_of(m)) > 1) {
+        char b[32];
+        snprintf(b, sizeof b, "%s - UP/DOWN: more", meter_short_names[m]);
+        scope_show_popup(b);
+    }
+}
+
+void meter_function_variant_step(int8_t dir)
+{
+    uint8_t cur = meter_submode < METER_SUBMODE_COUNT ? meter_submode : 0;
+    uint8_t m = meter_variant_step(cur, dir);
+    if (m == cur) {
+        scope_show_popup(meter_modes[cur].name);        /* single-variant position: say where we are */
+        return;
+    }
+    meter_function_set(m);
+    scope_show_popup(meter_modes[m].name);
 }
 
 /* ── Limits (pass/fail) ───────────────────────────────────────────── */

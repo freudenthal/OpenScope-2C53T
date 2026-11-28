@@ -117,7 +117,7 @@ current value. Softkeys arrived with the softkey UI (2026-10-06; spec
 
 | Button | Big / Graph / Stats | Limits | Fuse |
 |--------|---------------------|--------|------|
-| **MOVE** | **Function**: next function | Function | **Cal leads**: hold the tips together and press, to take the lead offset off every reading. On the Types page: **Fuse type** |
+| **MOVE** | **Function**: next dial position (V, Ohm, Cap, mA, A, Temp) | Function | **Cal leads**: hold the tips together and press, to take the lead offset off every reading. On the Types page: **Fuse type** |
 | **SELECT** | **Reset**: min/max/avg, chart, histogram | **Low**: arrows move it; press again = set to the reading | **Rating** (next, wrapping; arrows step). In Scan: **Draw if >** presets 0.1 / 0.2 / 0.5 / 1 / 2 mV |
 | **TRIGGER** | **Relative** on/off (zeros at the current reading). In Continuity: **Beep** threshold 10 / 30 / 50 / 100 Ohm | **High**, likewise | **Show**: Detail -> Table -> Scan -> Types |
 | **PRM** | **View**: Big -> Graph -> Stats -> Limits -> Fuse | View | View |
@@ -127,20 +127,39 @@ current value. Softkeys arrived with the softkey UI (2026-10-06; spec
 | Button | Action |
 |--------|--------|
 | **OK** | **Hold**: freeze the reading on screen now (HOLD badge); OK again = live |
-| **LEFT / RIGHT** | Previous / next function (Fuse view: fuse type) |
-| **UP / DOWN** | Limits view: move the highlighted limit. Fuse view: rating up/down (Scan: threshold ±0.1 mV) |
+| **LEFT / RIGHT** | Previous / next dial position: V, Ohm, Cap, mA, A, Temp (Fuse view: fuse type) |
+| **UP / DOWN** | Big / Graph / Stats: the variant inside the position (DC/AC; Ohm, Continuity, Diode). Limits view: move the highlighted limit. Fuse view: rating up/down (Scan: threshold ±0.1 mV) |
 | **AUTO** | Automatic function select (DC V / AC V) |
 | **SAVE** | Raw-frame debug overlay |
 
 Changing function is instant: the reading shows dashes while the meter chip
-switches in the background (~1.5 s in the `-meter` image). In the plain
-`coldtrace` image only DC volts is measured; other functions show `---`.
+switches in the background (about 1.5 s). Every function is measured in
+the `guest-coldtrace` image (since stage-270).
 
-### 11 Functions
+### 11 Functions on 6 dial positions
+
+LEFT / RIGHT (or the Function softkey) move between positions; UP / DOWN pick
+the variant. Every function autoranges by itself: there is no range key.
+Each position remembers the variant you left it on until power-off (a fresh
+boot starts each on DC / Resistance). Since 2026-11-27; before that LEFT/RIGHT
+walked all 11 in one list.
+
+| Position | UP / DOWN variants |
+|----------|--------------------|
+| **V**    | DC Voltage, AC Voltage |
+| **Ohm**  | Resistance, Continuity (short = below the Beep threshold, default 30 Ohm), Diode Test |
+| **Cap**  | Capacitance |
+| **mA**   | DC Current (mA), AC Current (mA) |
+| **A**    | DC Current (A), AC Current (A) |
+| **Temp** | Temperature |
+
+mA and A stay two positions because they are two input jacks, and the
+firmware cannot tell which one the lead is in. The submode numbers used over
+USB (`openscope set meter <name>`, SET_METER_MODE) are unchanged:
 
 ```
 0: DC Voltage       6: Resistance
-1: AC Voltage       7: Continuity  (short = below the Beep threshold, default 30 Ohm)
+1: AC Voltage       7: Continuity
 2: DC Current (mA)  8: Diode Test
 3: DC Current (A)   9: Capacitance
 4: AC Current (mA) 10: Temperature
@@ -306,10 +325,10 @@ Shows device info, pool status, heap free, license. **MENU** or **OK** to go bac
 | MENU   | -> Multimeter    | -> Signal Gen    | -> Settings      | Back / -> Scope  |
 | CH1    | Coupling DC/AC   |        -         |        -         |        -         |
 | CH2    | Coupling DC/AC   |        -         |        -         |        -         |
-| UP     | V/div up         |        -         | Amplitude up     | Selection up     |
-| DOWN   | V/div down       |        -         | Amplitude down   | Selection down   |
-| LEFT   | Timebase down    | Prev function    | Duty cycle down  |        -         |
-| RIGHT  | Timebase up      | Next function    | Duty cycle up    |        -         |
+| UP     | V/div up         | Next variant     | Amplitude up     | Selection up     |
+| DOWN   | V/div down       | Prev variant     | Amplitude down   | Selection down   |
+| LEFT   | Timebase down    | Prev position    | Duty cycle down  |        -         |
+| RIGHT  | Timebase up      | Next position    | Duty cycle up    |        -         |
 | OK     | Run/Stop         | Hold             | Output on/off    | Enter / Toggle   |
 | PRM    | Cycle FFT views  | Softkey: View    | Freq presets     |        -         |
 | SELECT | Probe 1X/10X     | Softkey (Reset)  | Cycle waveform   | Cycle comp type  |

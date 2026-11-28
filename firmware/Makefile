@@ -37,6 +37,7 @@ C_SOURCES += src/ui/scope_ui.c
 C_SOURCES += src/ui/meter_ui.c
 C_SOURCES += src/ui/softkey.c
 C_SOURCES += src/ui/fuse_model.c
+C_SOURCES += src/ui/meter_groups.c
 C_SOURCES += src/ui/siggen_ui.c
 C_SOURCES += src/ui/settings_ui.c
 C_SOURCES += src/ui/component_ui.c
@@ -688,7 +689,7 @@ test-config-persist: $(BUILD_DIR)/test_config_persist $(BUILD_DIR)/test_config_p
 test-stock-meter-literals:
 	python3 ../scripts/test_stock_meter_literals.py
 
-test-meter: test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals
+test-meter: test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter-groups
 
 # Redraw gate (B2): counts full-area repaints for the scope/siggen screens
 # against a transcription of the pre-B2 logic. See tests/test_redraw_gate.c.
@@ -717,6 +718,14 @@ $(BUILD_DIR)/test_fuse: tests/test_fuse.c src/ui/fuse_model.c src/ui/fuse_model.
 # Fuse tester arithmetic, colours and shapes. Keeps the pre-2026-10-06 current
 # formula (amps printed as mA) as a negative control that must fail.
 test-fuse: $(BUILD_DIR)/test_fuse
+	$<
+
+$(BUILD_DIR)/test_meter_groups: tests/test_meter_groups.c src/ui/meter_groups.c src/ui/meter_groups.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Isrc/ui $< src/ui/meter_groups.c -o $@
+
+# Meter dial positions: LEFT/RIGHT between V/Ohm/Cap/mA/A/Temp, UP/DOWN for
+# the variant (DC/AC, Ohm/Continuity/Diode); every submode placed once.
+test-meter-groups: $(BUILD_DIR)/test_meter_groups
 	$<
 
 # MCU-side trigger edge filter (trigger-modes S2 (c)): real EXP-55/56 records,
@@ -763,7 +772,7 @@ $(BUILD_DIR)/test_siggen: tests/test_siggen.c src/dsp/siggen_wave.c src/dsp/sigg
 test-siggen: $(BUILD_DIR)/test_siggen
 	$<
 
-.PHONY: all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-fft-live test-trig-edge test-acq-cfg test-mask-pf test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-coldtrace-usbtask guest-coldtrace-hwspi-usbtask guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter guest-coldtrace-faulttest guest-coldtrace-siggen test-bode test-shmem-layout test-siggen
+.PHONY: all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-fft-live test-trig-edge test-acq-cfg test-mask-pf test-fuse test-meter-groups test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-coldtrace-usbtask guest-coldtrace-hwspi-usbtask guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter guest-coldtrace-faulttest guest-coldtrace-siggen test-bode test-shmem-layout test-siggen
 
 # Bode sweep maths (step frequency, gain/phase, -3 dB bandwidth) and
 # bode_init(), which since the 2026-11-11 RAM diet fills a caller-owned result

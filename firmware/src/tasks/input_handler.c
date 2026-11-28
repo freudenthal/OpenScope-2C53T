@@ -785,6 +785,13 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             cmd = DCMD_DRAW_METER;
             send_cmd(dq, cmd);
         }
+        /* Meter Big/Graph/Stats: next variant in this dial position
+         * (DC -> AC, Ohm -> Continuity -> Diode). */
+        else if (current_mode == MODE_MULTIMETER) {
+            meter_function_variant_step(+1);
+            cmd = DCMD_DRAW_METER;
+            send_cmd(dq, cmd);
+        }
         else if (current_mode == MODE_SIGNAL_GEN) {
             siggen_amplitude_up();
             cmd = DCMD_DRAW_SIGGEN;
@@ -867,6 +874,11 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
         else if (current_mode == MODE_MULTIMETER &&
                  meter_layout == METER_LAYOUT_LIMITS) {
             meter_limits_nudge(-1);
+            cmd = DCMD_DRAW_METER;
+            send_cmd(dq, cmd);
+        }
+        else if (current_mode == MODE_MULTIMETER) {
+            meter_function_variant_step(-1);
             cmd = DCMD_DRAW_METER;
             send_cmd(dq, cmd);
         }

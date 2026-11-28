@@ -532,20 +532,14 @@ test-fpga-meter-plan: $(BUILD_DIR)/test_fpga_meter_plan
 $(BUILD_DIR)/test_meter_word_map: tests/test_meter_word_map.c src/drivers/fpga_meter_plan.c src/drivers/fpga_meter_plan.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/drivers $< src/drivers/fpga_meter_plan.c -o $@
 
-# The meter function-word map, from issue #15.
-#
-# ⚠ THIS TARGET IS EXPECTED TO FAIL. It is not broken, and it is deliberately
-# NOT part of `test-meter` or any other aggregate — a red aggregate teaches
-# people to ignore aggregates. Run it by name.
-#
-# stock_meter_cmd_low[] ties the right bytes to the wrong functions for 10 of
-# our 11 submodes (submode 0 "DCV" sends 0x0514, which is the SoC's Auto). The
-# correction is inbound as a contributor PR; when it lands, this target going
-# green IS the verification. Do not silence it by patching the table as a side
-# errand, and do not flip the AA 55 TX header default while it is still red.
+# The meter function-word map, from issue #15. The issue #15 correction has
+# landed: stock_meter_word_low_for_submode[] in src/drivers/fpga_meter_plan.c
+# gives every submode its own stock function word (DC V = 0x050C), and this
+# target passes. It is in HOST_TESTS (strict gate, stage-328). Do not change
+# the table to make it pass; the reference map in the test is the measured
+# third-party record.
 .PHONY: test-meter-word-map
 test-meter-word-map: $(BUILD_DIR)/test_meter_word_map
-	@echo "note: this target is EXPECTED to fail until the issue #15 word-table correction lands"
 	$<
 
 $(BUILD_DIR)/test_scope_measure: tests/test_scope_measure.c src/ui/scope_measure.c src/ui/scope_measure.h | $(BUILD_DIR)
@@ -796,6 +790,89 @@ $(BUILD_DIR)/test_shmem_layout_cmsis: tests/test_shmem_layout.c src/dsp/shared_m
 test-shmem-layout: $(BUILD_DIR)/test_shmem_layout $(BUILD_DIR)/test_shmem_layout_cmsis
 	$(BUILD_DIR)/test_shmem_layout
 	$(BUILD_DIR)/test_shmem_layout_cmsis
+
+# Upstream host tests that build and pass as they are (stage-328). Same build
+# lines as each file's header; test_fft and test_persistence also link
+# shared_mem.c (fft.c and persistence.c use its pool).
+$(BUILD_DIR)/test_automotive: tests/test_automotive.c src/modules/compression_test.c src/modules/alternator_test.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/modules $< src/modules/compression_test.c src/modules/alternator_test.c -lm -o $@
+
+test-automotive: $(BUILD_DIR)/test_automotive
+	$<
+
+$(BUILD_DIR)/test_component: tests/test_component.c src/tasks/component_test.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/tasks $< src/tasks/component_test.c -lm -o $@
+
+test-component: $(BUILD_DIR)/test_component
+	$<
+
+DECODE_SRCS = src/decode/decode_uart.c src/decode/decode_i2c.c src/decode/decode_spi.c src/decode/decode_can.c
+$(BUILD_DIR)/test_decode: tests/test_decode.c $(DECODE_SRCS) | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/decode $< $(DECODE_SRCS) -lm -o $@
+
+test-decode: $(BUILD_DIR)/test_decode
+	$<
+
+$(BUILD_DIR)/test_decode_kline: tests/test_decode_kline.c src/decode/decode_kline.c src/decode/decode_uart.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/decode $< src/decode/decode_kline.c src/decode/decode_uart.c -lm -o $@
+
+test-decode-kline: $(BUILD_DIR)/test_decode_kline
+	$<
+
+$(BUILD_DIR)/test_fft: tests/test_fft.c src/dsp/fft.c src/dsp/fft_test_signals.c src/dsp/shared_mem.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/dsp $< src/dsp/fft.c src/dsp/fft_test_signals.c src/dsp/shared_mem.c -lm -o $@
+
+test-fft: $(BUILD_DIR)/test_fft
+	$<
+
+$(BUILD_DIR)/test_persistence: tests/test_persistence.c src/ui/persistence.c src/dsp/shared_mem.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui -Isrc/dsp $< src/ui/persistence.c src/dsp/shared_mem.c -lm -o $@
+
+test-persistence: $(BUILD_DIR)/test_persistence
+	$<
+
+$(BUILD_DIR)/test_theme: tests/test_theme.c src/ui/theme.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui -Isrc/drivers $< src/ui/theme.c -o $@
+
+test-theme: $(BUILD_DIR)/test_theme
+	$<
+
+$(BUILD_DIR)/test_waterfall_blit: tests/test_waterfall_blit.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra $< -o $@
+
+test-waterfall-blit: $(BUILD_DIR)/test_waterfall_blit
+	$<
+
+$(BUILD_DIR)/test_xy_roll_trend: tests/test_xy_roll_trend.c src/ui/xy_mode.c src/ui/roll_mode.c src/ui/trend_plot.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -DTEST_BUILD -Isrc/ui $< src/ui/xy_mode.c src/ui/roll_mode.c src/ui/trend_plot.c -lm -o $@
+
+test-xy-roll-trend: $(BUILD_DIR)/test_xy_roll_trend
+	$<
+
+# Upstream tests, not built:
+#   tests/test_config_screenshot.c  screenshot.c cannot initialize (segfault at run); removal is stage-331
+#   tests/test_decode_noisy.c  -Werror: sign-compare at tests/test_decode_noisy.c:494 (85/85 pass without -Werror)
+#   tests/test_font.c  link: undefined lcd_fill_rect (font.c calls it; the test stubs only lcd_set_pixel/window/write_data)
+
+# Every host C unit test (stage-328). scripts/test_firmware_units.py runs each
+# one in the strict gate as `make BUILD_DIR=build-gate-hosttests
+# HOST_CC="gcc -Werror" <target>` and fails if a test-* target is in neither
+# this list nor its named exclusions (test-host, test-meter,
+# test-stock-meter-literals), or if a tests/*.c file is built by nothing.
+HOST_TESTS = test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan \
+             test-meter-word-map test-meter-groups test-scope-measure test-scope-cal \
+             test-scope-timebase test-scope-cursor test-scope-freq test-fw-loader \
+             test-esp-comm test-remote-proto test-usb-ept-flags test-usb-link-policy \
+             test-config-persist test-redraw-gate test-fft-live test-fuse test-trig-edge \
+             test-acq-cfg test-mask-pf test-siggen test-bode test-shmem-layout \
+             test-automotive test-component test-decode test-decode-kline test-fft \
+             test-persistence test-theme test-waterfall-blit test-xy-roll-trend
+
+.PHONY: test-host print-host-tests $(HOST_TESTS)
+test-host: $(HOST_TESTS)
+
+print-host-tests:
+	@echo $(HOST_TESTS)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

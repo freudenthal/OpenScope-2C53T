@@ -19,6 +19,9 @@ Usage:
   python3 scripts/run_tests.py             # run all, report skips prominently
   python3 scripts/run_tests.py --strict    # exit non-zero if anything skipped
   python3 scripts/run_tests.py -k iap      # only suites matching a substring
+
+The firmware host C unit tests (every `make test-*` target in HOST_TESTS)
+run through test_firmware_units.py (stage-328).
 """
 
 from __future__ import annotations
@@ -59,6 +62,14 @@ SUITES = (
     "test_shell_table.py",
     "test_stock_caplog.py",
     "test_ramfunc_isolated.py",
+    # stage-328: every firmware host C unit test (make print-host-tests), the
+    # two stock-binary scripts (plain scripts: one check each, see run_suite),
+    # and two unittest suites that needed no hardware but were never listed.
+    "test_firmware_units.py",
+    "test_stock_meter_literals.py",
+    "test_stock_h2_table.py",
+    "test_dmm_goal_validation.py",
+    "test_openscope_live_debug.py",
     "test_firmware_build.py",
     "test_remote_proto.py",
     "test_openscope_host.py",
@@ -85,6 +96,9 @@ SKIP_LINE_RE = re.compile(
 )
 # the non-unittest suites print a bare:  skipped 'reason'
 BARE_SKIP_RE = re.compile(r"^skipped ['\"](.*)['\"]\s*$", re.MULTILINE)
+# test_stock_h2_table.py / test_stock_meter_literals.py print, and exit 0:
+#   stock H2/SPI3 table: skipped; missing <path>
+SEMI_SKIP_RE = re.compile(r"^(?P<name>[^\n:]+): skipped; (?P<reason>.*?)\s*$", re.MULTILINE)
 
 GREEN, RED, YELLOW, BOLD, DIM, RESET = (
     ("\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[2m", "\033[0m")
@@ -128,12 +142,17 @@ def run_suite(name: str) -> SuiteResult:
         (m.group("name"), m.group("reason")) for m in SKIP_LINE_RE.finditer(result.output)
     ]
     result.skipped += [("(whole suite)", m.group(1)) for m in BARE_SKIP_RE.finditer(result.output)]
+    result.skipped += [(m.group("name"), m.group("reason")) for m in SEMI_SKIP_RE.finditer(result.output)]
 
     # Suites that don't use unittest report their own totals; fall back to the
     # aggregate count so the summary isn't silently zero for them.
     if not result.ran:
         legacy = re.search(r"^(\d+) tests? OK", result.output, re.MULTILINE)
         result.ran = int(legacy.group(1)) if legacy else 0
+    # A plain script that passed, printed no count and skipped nothing is one
+    # check (stage-328: test_stock_h2_table.py, test_stock_meter_literals.py).
+    if not result.ran and result.ok and not result.skipped:
+        result.ran = 1
     if not result.skipped:
         count = SKIP_COUNT_RE.search(result.output)
         if count and int(count.group(1)):

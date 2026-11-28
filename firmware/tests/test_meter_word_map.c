@@ -2,18 +2,17 @@
  * test_meter_word_map.c — the executable specification for the meter
  * function-word table.
  *
- * ┌──────────────────────────────────────────────────────────────────────┐
- * │  THIS TEST IS EXPECTED TO FAIL RIGHT NOW.  IT IS NOT A BROKEN BUILD. │
- * └──────────────────────────────────────────────────────────────────────┘
+ * The table is `stock_meter_word_low_for_submode[]` in
+ * src/drivers/fpga_meter_plan.c, read through
+ * fpga_meter_stock_cmd_word_for_submode().  Its predecessor
+ * (`stock_meter_cmd_low[]`) selected the wrong meter function for 10 of 11
+ * submodes (submode 0 "DCV" sent 0x0514, the meter SoC's *Auto* word).  The
+ * issue #15 correction has landed: every submode now selects its own word
+ * (DC V = 0x050C) and this test passes.  It encodes what the table must be, so
+ * a regression in the table fails it.
  *
- * `stock_meter_cmd_low[]` in src/drivers/fpga_meter_plan.c selects the WRONG
- * meter function for 10 of our 11 submodes.  Only Temperature is right, and
- * that by coincidence.  Submode 0 "DCV" sends 0x0514, which is the meter SoC's
- * *Auto* word.  This test encodes what the table should be, so that when the
- * correction lands the test flipping to green IS the verification.
- *
- * Deliberately NOT wired into `make test-meter` or any other aggregate target:
- * a red aggregate teaches people to ignore aggregates.  Run it by name:
+ * Runs in the strict gate (HOST_TESTS, scripts/test_firmware_units.py,
+ * stage-328) and by name:
  *
  *     make test-meter-word-map
  *
@@ -27,7 +26,7 @@
  * walked stock's own meter menu and recorded one word per function.
  *
  * Cross-checks that this file must not be edited without repeating:
- *   - Every one of the eight low bytes in our own `stock_meter_cmd_low[]`
+ *   - Every one of the eight low bytes in the old `stock_meter_cmd_low[]`
  *     appears somewhere in these twelve.  The bytes were recovered correctly;
  *     it was the function ASSIGNMENT that was wrong.
  *   - `scripts/test_stock_meter_literals.py` pins those eight bytes against the
@@ -382,9 +381,8 @@ static void print_banner(void)
     printf(" meter function-word map  --  executable spec for issue #15\n");
     printf(" %s\n", ISSUE_URL);
     printf("\n");
-    printf(" THIS TEST IS EXPECTED TO FAIL until the corrected word table lands.\n");
-    printf(" A red result here is a DOCUMENTED, KNOWN DEFECT, not a broken build.\n");
-    printf(" It is deliberately excluded from `make test-meter` for that reason.\n");
+    printf(" Table: stock_meter_word_low_for_submode[] (src/drivers/fpga_meter_plan.c).\n");
+    printf(" The issue #15 correction has landed; a red result is a regression.\n");
     printf("\n");
     printf(" Reference: twelve stock meter words measured on bench unit #2 by\n");
     printf(" contributor Stlkv with a logger patched into stock V1.2.0, published\n");
@@ -393,26 +391,20 @@ static void print_banner(void)
     printf("\n");
 }
 
-static void print_expected_failure_summary(void)
+static void print_failure_summary(void)
 {
     printf("\n");
     printf("-------------------------------------------------------------------------\n");
     printf(" RESULT: FAIL  --  %d check(s); %d of %u submodes send the wrong word.\n",
            failures, mismatched_submodes, (unsigned)SUBMODE_EXPECTATION_COUNT);
     printf("\n");
-    printf(" THIS IS THE EXPECTED RESULT ON main TODAY. Nothing is broken.\n");
+    printf(" This is a REGRESSION: the issue #15 correction had landed and this test\n");
+    printf(" passed (strict gate, stage-328).\n");
     printf("\n");
-    printf(" Cause: stock_meter_cmd_low[] in src/drivers/fpga_meter_plan.c ties the\n");
-    printf(" right bytes to the wrong functions, and lacks 0x0D / 0x0E / 0x15 / 0x16\n");
-    printf(" entirely -- which is why the shared-slot fallbacks in that file exist.\n");
-    printf("\n");
-    printf(" Fix: the correction is contributor work, inbound as a PR on issue #15.\n");
-    printf(" Do NOT patch the table to silence this test as a side errand, and do\n");
-    printf(" NOT flip the AA 55 TX header default (fpga.c) while it is still red:\n");
-    printf(" with the header on and the table wrong the meter OBEYS wrong function\n");
-    printf(" words and drives its relays into the wrong mode.\n");
-    printf("\n");
-    printf(" When the PR lands, this test going green IS the verification.\n");
+    printf(" Look at stock_meter_word_low_for_submode[] in src/drivers/fpga_meter_plan.c\n");
+    printf(" and fpga_meter_stock_cmd_word_for_submode(). With the AA 55 TX header on\n");
+    printf(" and the table wrong, the meter OBEYS wrong function words and drives its\n");
+    printf(" relays into the wrong mode. Do not edit the reference map to match.\n");
     printf(" See %s\n", ISSUE_URL);
     printf("-------------------------------------------------------------------------\n");
 }
@@ -444,7 +436,7 @@ int main(void)
     test_invalid_submode_still_refuses();
 
     if (failures) {
-        print_expected_failure_summary();
+        print_failure_summary();
         return 1;
     }
 

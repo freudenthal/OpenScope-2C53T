@@ -33,6 +33,12 @@ firmware/stock_dispatcher/build/
 firmware/build-gate-*/
 firmware/bootloader/build-gate/
 
+# Host package metadata and caches (stage-328), and the reports that
+# scripts/test_dmm_goal_validation.py writes under tmp/ in the strict gate.
+tools/openscope_host/*.egg-info/
+tools/openscope_host/.pytest_cache/
+/tmp/
+
 # Compiled test binaries (keep .c source, ignore executables)
 firmware/tests/test_automotive
 firmware/tests/test_bode_mask

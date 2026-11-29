@@ -95,7 +95,6 @@ C_SOURCES += src/util/cal_backup_core.c
 C_SOURCES += src/util/cal_backup.c
 C_SOURCES += src/util/cal_reference.c
 C_SOURCES += src/util/settings_store.c
-C_SOURCES += src/util/screenshot.c
 C_SOURCES += src/decode/decode_uart.c
 C_SOURCES += src/decode/decode_i2c.c
 C_SOURCES += src/decode/decode_spi.c
@@ -850,7 +849,6 @@ test-xy-roll-trend: $(BUILD_DIR)/test_xy_roll_trend
 	$<
 
 # Upstream tests, not built:
-#   tests/test_config_screenshot.c  screenshot.c cannot initialize (segfault at run); removal is stage-331
 #   tests/test_decode_noisy.c  -Werror: sign-compare at tests/test_decode_noisy.c:494 (85/85 pass without -Werror)
 #   tests/test_font.c  link: undefined lcd_fill_rect (font.c calls it; the test stubs only lcd_set_pixel/window/write_data)
 

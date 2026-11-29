@@ -582,8 +582,10 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             meter_toggle_debug_overlay();
             send_cmd(dq, cmd);
         } else {
-            /* There is no on-device screenshot store: src/util/screenshot.c has
-             * no caller, and writing the stock FAT volume is not implemented.
+            /* There is no on-device screenshot store. The old BMP screenshot
+             * module could never initialize (it needed more RAM than the
+             * shared pool holds) and was removed in stage-331; writing the
+             * stock FAT volume is not implemented.
              * Until 2026-10-03 this printed "SAVED #n" and wrote nothing
              * (audit P3, dev plan 2.6) -- a confirmation of something that
              * never happened. Say so instead. Screenshots work over USB:

@@ -1826,92 +1826,190 @@ static void draw_cursors(void)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- * Persistence overlay
- * ═══════════════════════════════════════════════════════════════════ */
+ * Overlays from the pass's record: persistence and math (stage-334)
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * G-500 and G-370: both overlays used to draw a synthetic sine (and a fixed
+ * square), and only on the full redraw, so they showed for a frame and then
+ * vanished under the live compositor. Now both draw the pass's snapshot on
+ * every pass: draw_scope_screen() paints them as layers, and
+ * draw_scope_live_frame() composites them per pixel (persistence under the
+ * grid, math over the traces). Both use the traces' own trigger offset and x
+ * mapping (column x = sample x of the shifted record), so their edges sit on
+ * the traces' edges. No record: nothing new is drawn. */
 
-static void draw_persistence_overlay(uint32_t frame)
+/* The math label sits clear of the STOP badge (RUN_STOP_X) and the trigger
+ * status; the live compositor leaves a hole there while math is on. */
+#define MATH_LABEL_X    186
+#define MATH_LABEL_W    80
+
+/* A+B and A-B span +-255 counts, past the int16 result's +-128-count
+ * saturation: they are computed and drawn at half scale (label "/2"). */
+static bool math_half_scale(void)
+{
+    return math_op == MATH_ADD || math_op == MATH_SUB;
+}
+
+/* The offset both traces are shifted by this pass, chosen exactly as
+ * draw_demo_waveform() chooses it (same source rule, same helper). */
+static uint16_t overlay_offset(const scope_state_t *ss,
+                               const volatile uint8_t *c1,
+                               const volatile uint8_t *c2)
+{
+    const volatile uint8_t *trig_src =
+        (ss->trigger.source == TRIG_SRC_CH2 && c2) ? c2 : (c1 ? c1 : c2);
+    return scope_soft_trigger_offset(ss, trig_src);
+}
+
+/* Add this pass's CH1 trace, with its vertical edges, to the persistence
+ * buffer, then decay it. a1: CH1's band transform as the trace is drawn
+ * (off: no CH1 trace, nothing is added; the decay still runs, so an old trail
+ * fades). Call once per pass, from the renderer that draws the pass. */
+static void persist_feed_pass(const volatile uint8_t *b1, const autofit_t *a1)
+{
+    if (b1 != NULL && a1 != NULL && a1->on) {
+        /* static (stage-165, S-3): the display stack is 3,072 B. */
+        static uint16_t y_vals[PERSIST_WIDTH];
+        for (uint16_t x = 0; x < PERSIST_WIDTH; x++) {
+            int y = (int)autofit_y(a1, b1[x]) - (int)SCOPE_TOP;
+            if (y < 0) y = 0;
+            if (y >= PERSIST_HEIGHT) y = PERSIST_HEIGHT - 1;
+            y_vals[x] = (uint16_t)y;
+        }
+        persist_add_trace(y_vals, 0);
+        for (uint16_t x = 1; x < PERSIST_WIDTH; x++) {      /* the edges */
+            const uint16_t lo = (y_vals[x - 1] < y_vals[x]) ? y_vals[x - 1] : y_vals[x];
+            const uint16_t hi = (y_vals[x - 1] < y_vals[x]) ? y_vals[x] : y_vals[x - 1];
+            for (uint16_t v = (uint16_t)(lo + 1u); v < hi; v++)
+                persist_add_point(x, v);
+        }
+    }
+    persist_decay();
+}
+
+/* This pass's math trace: y per column, -1 = off the scope area. */
+static int16_t g_math_y[LCD_WIDTH];
+
+/* Compute the math trace from both records (already shifted by the trace
+ * offset): signed raw counts (sample - 128), through math_channel_compute()
+ * at its int16 full scale (counts * 256 in, / 256 out, so A*B comes out
+ * normalised to full scale), drawn on the fixed slope of the true-scale
+ * render (256 counts = SCOPE_H px) about the middle. Either record missing,
+ * or math off: false, no math trace. Volts: backlog 390. */
+static bool math_prepare_pass(const volatile uint8_t *b1, const volatile uint8_t *b2)
+{
+    if (!math_enabled || b1 == NULL || b2 == NULL)
+        return false;
+
+    /* static (stage-165, S-3): 1,920 B on the 3,072 B display stack. One
+     * caller task, the display task. */
+    static int16_t ch_a[LCD_WIDTH], ch_b[LCD_WIDTH], result[LCD_WIDTH];
+    for (uint16_t x = 0; x < LCD_WIDTH; x++) {
+        ch_a[x] = (int16_t)(((int)b1[x] - 128) * 256);
+        ch_b[x] = (int16_t)(((int)b2[x] - 128) * 256);
+    }
+
+    math_config_t cfg;
+    cfg.operation = (math_op_t)math_op;
+    cfg.scale = math_half_scale() ? 0.5f : 1.0f;
+    math_channel_compute(ch_a, ch_b, result, LCD_WIDTH, &cfg);
+
+    /* +-128 counts map to +-103 px around the middle; the -128 end lands on
+     * SCOPE_BOT itself, so the y is pinned inside the area, not dropped. */
+    for (uint16_t x = 0; x < LCD_WIDTH; x++) {
+        const int counts = (int)result[x] / 256;
+        int y = (int)SCOPE_MID_Y - counts * (int)SCOPE_H / 256;
+        if (y < SCOPE_TOP) y = SCOPE_TOP;
+        if (y > SCOPE_BOT - 1) y = SCOPE_BOT - 1;
+        g_math_y[x] = (int16_t)y;
+    }
+    return true;
+}
+
+/* Full path, layer 1 (under the grid). */
+static void draw_persistence_overlay(void)
 {
     /* The buffer is claimed by scope_pool_sync(); a refused claim draws no
      * overlay instead of writing through a null buffer. */
     if (!persist_enabled || !persist_is_initialized()) return;
 
-    /* Feed demo waveform y-values into persistence buffer */
-    static const int8_t sin_lut_p[64] = {
-         0, 10, 19, 29, 38, 47, 56, 63, 71, 77, 83, 88, 92, 96, 98, 99,
-        100, 99, 98, 96, 92, 88, 83, 77, 71, 63, 56, 47, 38, 29, 19, 10,
-         0,-10,-19,-29,-38,-47,-56,-63,-71,-77,-83,-88,-92,-96,-98,-99,
-       -100,-99,-98,-96,-92,-88,-83,-77,-71,-63,-56,-47,-38,-29,-19,-10,
-    };
-
-    uint16_t y_vals[PERSIST_WIDTH];
-    uint16_t y_center = SCOPE_H / 2;
-    for (uint16_t px = 0; px < PERSIST_WIDTH; px++) {
-        uint8_t idx = (uint8_t)((px * 4 + frame) & 0x3F);
-        int16_t yv = (int16_t)(y_center - (sin_lut_p[idx] * 40 / 100));
-        if (yv < 0) yv = 0;
-        if (yv >= PERSIST_HEIGHT) yv = PERSIST_HEIGHT - 1;
-        y_vals[px] = (uint16_t)yv;
+    const scope_state_t *ss = scope_state_get();
+    const volatile uint8_t *c1 = snap_ch1();
+    const volatile uint8_t *c2 = snap_ch2();
+    autofit_t a1 = { false, 0, 0, 0, 8, 0 };
+    const volatile uint8_t *b1 = NULL;
+    if (c1 != NULL && ss->ch1.enabled) {
+        /* CH1's band as draw_demo_waveform() draws it: the top half when CH2
+         * shows too, else the whole area. */
+        const bool ch2_shown = ss->ch2.enabled && c2 != NULL;
+        b1 = c1 + overlay_offset(ss, c1, c2);
+        autofit_prep(&a1, b1, SCOPE_TOP, ch2_shown ? SCOPE_MID_Y - 1 : SCOPE_BOT, 0);
     }
-    persist_add_trace(y_vals, 0);
-    persist_decay();
+    persist_feed_pass(b1, &a1);
 
     const uint8_t *buf = persist_get_buffer();
     if (!buf) return;
 
-    for (uint16_t y = 0; y < PERSIST_HEIGHT; y++) {
-        for (uint16_t x = 0; x < PERSIST_WIDTH; x++) {
-            uint8_t intensity = buf[y * PERSIST_WIDTH + x];
-            if (intensity > 0) {
-                uint16_t color = persist_intensity_to_color_ch1(intensity);
-                if (color != 0x0000)
-                    lcd_set_pixel(x, y + SCOPE_TOP, color);
+    /* One window per column over its nonzero span. Real traces leave up to
+     * 64 frames of trail (MEDIUM decay 4/frame); a window per pixel took
+     * 0.7-1.2 s per full draw on the bench (stage-334). */
+    const uint16_t bg = theme_get()->background;
+    for (uint16_t x = 0; x < PERSIST_WIDTH; x++) {
+        int16_t lo = -1, hi = -1;
+        for (uint16_t y = 0; y < PERSIST_HEIGHT; y++) {
+            if (buf[(uint32_t)y * PERSIST_WIDTH + x] != 0) {
+                if (lo < 0) lo = (int16_t)y;
+                hi = (int16_t)y;
             }
+        }
+        if (lo < 0) continue;
+        lcd_set_window(x, (uint16_t)(SCOPE_TOP + lo), 1, (uint16_t)(hi - lo + 1));
+        for (int16_t y = lo; y <= hi; y++) {
+            const uint8_t in = buf[(uint32_t)y * PERSIST_WIDTH + x];
+            const uint16_t pc = in ? persist_intensity_to_color_ch1(in) : 0x0000;
+            lcd_write_data(pc != 0x0000 ? pc : bg);
         }
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- * Math channel overlay
- * ═══════════════════════════════════════════════════════════════════ */
-
-static void draw_math_waveform(uint32_t frame)
+/* Full path, layer 6 (over the traces). */
+static void draw_math_waveform(void)
 {
     if (!math_enabled) return;
 
     const theme_t *th = theme_get();
+    const scope_state_t *ss = scope_state_get();
+    const volatile uint8_t *c1 = snap_ch1();
+    const volatile uint8_t *c2 = snap_ch2();
 
-    static const int8_t sin_lut_m[64] = {
-         0, 10, 19, 29, 38, 47, 56, 63, 71, 77, 83, 88, 92, 96, 98, 99,
-        100, 99, 98, 96, 92, 88, 83, 77, 71, 63, 56, 47, 38, 29, 19, 10,
-         0,-10,-19,-29,-38,-47,-56,-63,-71,-77,-83,-88,-92,-96,-98,-99,
-       -100,-99,-98,-96,-92,-88,-83,-77,-71,-63,-56,-47,-38,-29,-19,-10,
-    };
-
-    /* static (stage-165, S-3): 1,920 B on the 3,072 B display stack. One
-     * caller, the display task. */
-    static int16_t ch_a[LCD_WIDTH], ch_b[LCD_WIDTH], result[LCD_WIDTH];
-    for (uint16_t x = 0; x < LCD_WIDTH; x++) {
-        uint8_t idx = (uint8_t)((x * 4 + frame) & 0x3F);
-        ch_a[x] = (int16_t)(sin_lut_m[idx] * 40);
-        uint8_t phase = (uint8_t)((x * 4 + frame) & 0x3F);
-        ch_b[x] = (int16_t)(phase < 32 ? -2500 : 2500);
+    if (c1 != NULL && c2 != NULL) {
+        const uint16_t toff = overlay_offset(ss, c1, c2);
+        if (math_prepare_pass(c1 + toff, c2 + toff)) {
+            int16_t prev = -1;
+            for (uint16_t x = 0; x < LCD_WIDTH; x++) {
+                const int16_t y = g_math_y[x];
+                if (y < 0) { prev = -1; continue; }
+                int16_t lo = y, hi = y;                  /* connect the edges */
+                if (prev >= 0) {
+                    if (prev < lo) lo = prev;
+                    if (prev > hi) hi = prev;
+                }
+                for (int16_t v = lo; v <= hi; v++)
+                    lcd_set_pixel(x, (uint16_t)v, th->warning);
+                prev = y;
+            }
+        }
     }
 
-    math_config_t cfg;
-    cfg.operation = (math_op_t)math_op;
-    cfg.scale = 1.0f;
-    math_channel_compute(ch_a, ch_b, result, LCD_WIDTH, &cfg);
-
-    uint16_t y_center = SCOPE_MID_Y;
-    for (uint16_t x = 0; x < LCD_WIDTH; x++) {
-        int16_t y = (int16_t)(y_center - result[x] / 100);
-        if (y >= SCOPE_TOP && y < SCOPE_BOT)
-            lcd_set_pixel(x, (uint16_t)y, th->warning);
-    }
-
-    const char *name = math_channel_name((math_op_t)math_op);
-    font_draw_string(130, SCOPE_TOP, "MATH:", th->warning, th->warning, &font_small);
-    font_draw_string(170, SCOPE_TOP, name, th->warning, th->warning, &font_small);
+    /* The live compositor never repaints this box (its hole), so clear it
+     * here: trace pixels left under the label would stay until the next
+     * full draw. */
+    lcd_fill_rect(MATH_LABEL_X, STOP_DECO_TOP, MATH_LABEL_W,
+                  STOP_DECO_BOT - STOP_DECO_TOP, th->background);
+    char lbl[16];
+    snprintf(lbl, sizeof(lbl), "MATH:%s%s", math_channel_name((math_op_t)math_op),
+             math_half_scale() ? "/2" : "");
+    font_draw_string(MATH_LABEL_X, STOP_DECO_TOP, lbl, th->warning, th->warning, &font_small);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -2407,7 +2505,7 @@ void draw_scope_screen(uint32_t frame)
     lcd_fill_rect(0, SCOPE_TOP, LCD_WIDTH, SCOPE_H, th->background);
 
     /* Layer 1: Persistence overlay (under everything) */
-    draw_persistence_overlay(frame);
+    draw_persistence_overlay();
 
     /* Layer 2: Grid */
     draw_scope_grid();
@@ -2438,7 +2536,7 @@ void draw_scope_screen(uint32_t frame)
     }
 
     /* Layer 6: Math channel overlay */
-    draw_math_waveform(frame);
+    draw_math_waveform();
 
     /* Layer 7: Cursor lines */
     draw_cursors();
@@ -2575,6 +2673,18 @@ void draw_scope_live_frame(void)
         autofit_prep(&a2, b2, SCOPE_TOP, SCOPE_BOT, 1);
     }
 
+    /* stage-334: this pass's persistence (fed from CH1 through a1, the
+     * transform the CH1 trace is drawn with) and math trace, composited in
+     * the column loop below at the full path's layers. */
+    const uint8_t *pbuf = NULL;
+    if (persist_enabled && persist_is_initialized()) {
+        persist_feed_pass(b1, &a1);
+        pbuf = persist_get_buffer();
+    }
+    const bool mth = math_prepare_pass(b1, b2);
+    const bool math_label = math_enabled;   /* painted by the full draw */
+    int16_t pm = -1;                         /* previous column's math y */
+
     /* Trigger dotted line, placed exactly as the full path places it: on the
      * trigger source's autofit, at the record code where the hardware fires. */
     int16_t trig_y = trigger_marker_y(ss, (ss->trigger.source == TRIG_SRC_CH2) ? &a2 : &a1);
@@ -2613,6 +2723,17 @@ void draw_scope_live_frame(void)
         p1 = y1;
         p2 = y2;
 
+        /* Math span for this column, joined to the previous column. */
+        int16_t lom = -1, him = -1;
+        if (mth && g_math_y[x] >= 0) {
+            lom = him = g_math_y[x];
+            if (pm >= 0) {
+                if (pm < lom) lom = pm;
+                if (pm > him) him = pm;
+            }
+        }
+        pm = mth ? g_math_y[x] : (int16_t)-1;
+
         /* Mask overlay for this column: the strip colour and whether either
          * trace is painted as outside the mask. */
         bool     mdot = false;
@@ -2645,9 +2766,11 @@ void draw_scope_live_frame(void)
         uint16_t seg_top[3], seg_bot[3];
         uint8_t  nseg = 0;
         uint16_t seg_y = SCOPE_TOP;
-        if (stop_holes &&
-            ((x >= RUN_STOP_X && x < RUN_STOP_X + RUN_STOP_W) ||
-             (x >= TRIG_STATUS_X && x < TRIG_STATUS_X + TRIG_STATUS_W))) {
+        /* stage-334: the math label is a hole on the same rows. */
+        if ((stop_holes &&
+             ((x >= RUN_STOP_X && x < RUN_STOP_X + RUN_STOP_W) ||
+              (x >= TRIG_STATUS_X && x < TRIG_STATUS_X + TRIG_STATUS_W))) ||
+            (math_label && x >= MATH_LABEL_X && x < MATH_LABEL_X + MATH_LABEL_W)) {
             seg_top[nseg] = seg_y;
             seg_bot[nseg] = STOP_DECO_TOP;
             nseg++;
@@ -2677,6 +2800,8 @@ void draw_scope_live_frame(void)
             else if (mstrip && y >= band_bot - MASK_STRIP_H &&
                      (!mdot || ((x + y) & 1u) == 0u))
                 c = mstrip;
+            else if (lom >= 0 && (int16_t)y >= lom && (int16_t)y <= him)
+                c = th->warning;                     /* math, over the traces */
             else if (a2.on && (int16_t)y >= lo2 && (int16_t)y <= hi2)
                 c = tc2;
             else if (a1.on && (int16_t)y >= lo1 && (int16_t)y <= hi1)
@@ -2691,8 +2816,17 @@ void draw_scope_live_frame(void)
             else if (((x & 31u) == 0 && (y & 1u) == 0) ||
                      (((y - SCOPE_TOP) % 26u) == 0 && (x & 1u) == 0))
                 c = th->grid;
-            else
+            else {
+                /* Persistence: under the grid, over the background. */
                 c = th->background;
+                if (pbuf != NULL && y < SCOPE_TOP + PERSIST_HEIGHT) {
+                    const uint8_t in = pbuf[(uint32_t)(y - SCOPE_TOP) * PERSIST_WIDTH + x];
+                    if (in != 0) {
+                        const uint16_t pc = persist_intensity_to_color_ch1(in);
+                        if (pc != 0x0000) c = pc;
+                    }
+                }
+            }
             lcd_write_data(c);
         }
         }

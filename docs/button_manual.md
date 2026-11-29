@@ -282,12 +282,14 @@ Press **OK** on any item to cycle its value. **MENU** to go back.
 ### Math / Persist Sub-menu (depth 3)
 
 ```
-> Math Channel      [Off / A+B / A-B / A*B / A/B / Max / Min]
+> Math Channel      [Off / A+B / A-B / A*B / -A / -B]
   Persistence       [On / Off]
   Back
 ```
 
-- **Math Channel**: OK cycles through math operations, then back to Off
+- **Math Channel**: OK cycles through math operations, then back to Off. The trace is CH1 (A)
+  and CH2 (B) in raw ADC counts, drawn on the live screen; A+B and A-B are drawn at half
+  scale (label `/2`)
 - **Persistence**: OK toggles on/off. Enabling persistence claims the shared memory pool (evicts FFT if active)
 
 ### Component Tester (depth 4)

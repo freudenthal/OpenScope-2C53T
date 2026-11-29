@@ -285,6 +285,16 @@ volatile uint32_t ui_loop_count         = 0;
  * the frame time a live trace sees. Most passes skip, so period_us alone
  * mostly shows the idle 50 ms tick. */
 volatile uint32_t ui_draw_period_us     = 0;
+/* stage-334 (G-490): the longest display pass, written when
+ * ui_loop_max_period_us grows. A pass time covers the previous pass's work
+ * plus this pass's queue wait, so mode and branch are the PREVIOUS pass's:
+ * branch = the display command it handled, UI_MAXPASS_PERIODIC for a pass
+ * with no command. `ui dump` prints it as the ui_maxpass line. */
+#define UI_MAXPASS_PERIODIC 0xFFFFu
+volatile uint32_t ui_maxpass_at_ms      = 0;
+volatile uint32_t ui_maxpass_us         = 0;
+volatile uint16_t ui_maxpass_branch     = UI_MAXPASS_PERIODIC;
+volatile uint8_t  ui_maxpass_mode       = 0;
 static bool g_scope_drew_this_pass;
 volatile uint32_t ui_settings_draws     = 0;
 volatile uint32_t ui_settings_skipped   = 0;
@@ -623,16 +633,26 @@ static void vDisplayTask(void *pvParameters)
         {
             static uint32_t last_pass;
             static bool have_pass;
+            static uint16_t prev_branch = UI_MAXPASS_PERIODIC;
+            static uint8_t  prev_mode;
             const uint32_t now = ui_cycles();
             if (have_pass) {
                 const uint32_t us = ui_cycles_to_us(now - last_pass);
                 ui_loop_period_us = us;
-                if (us > ui_loop_max_period_us) ui_loop_max_period_us = us;
+                if (us > ui_loop_max_period_us) {
+                    ui_maxpass_at_ms  = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+                    ui_maxpass_mode   = prev_mode;
+                    ui_maxpass_branch = prev_branch;
+                    ui_maxpass_us     = us;
+                    ui_loop_max_period_us = us;
+                }
                 if (g_scope_drew_this_pass) ui_draw_period_us = us;
             }
             g_scope_drew_this_pass = false;
             last_pass = now;
             have_pass = true;
+            prev_branch = got_cmd ? (uint16_t)cmd : (uint16_t)UI_MAXPASS_PERIODIC;
+            prev_mode   = (uint8_t)current_mode;
             ui_loop_count++;
         }
         if (got_cmd) {

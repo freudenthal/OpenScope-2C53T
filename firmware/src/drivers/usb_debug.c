@@ -6513,6 +6513,10 @@ extern volatile uint32_t ui_scope_draw_us, ui_scope_max_draw_us;
 extern volatile uint32_t ui_loop_period_us, ui_loop_max_period_us, ui_loop_count;
 extern volatile uint32_t ui_draw_period_us;
 extern volatile uint32_t ui_settings_draws, ui_settings_skipped;
+/* stage-334 (G-490): the longest pass (main.c). */
+extern volatile uint32_t ui_maxpass_at_ms, ui_maxpass_us;
+extern volatile uint16_t ui_maxpass_branch;
+extern volatile uint8_t  ui_maxpass_mode;
 
 static void cmd_ui_dump(void)
 {
@@ -6564,6 +6568,20 @@ static void cmd_ui_dump(void)
                      ui_scope_draw_us, ui_scope_max_draw_us,
                      ui_loop_count, ui_loop_period_us, ui_loop_max_period_us,
                      ui_draw_period_us, ui_settings_draws, ui_settings_skipped);
+    /* stage-334 (G-490): when the longest pass ended, the mode and display
+     * command of the pass whose work it covers ("periodic" = no command),
+     * and its length; us equals max_period_us above. Not a scope_ui key. */
+    {
+        char br[12];
+        const uint16_t b = ui_maxpass_branch;
+        if (b == 0xFFFFu)
+            snprintf(br, sizeof(br), "periodic");
+        else
+            snprintf(br, sizeof(br), "dcmd%u", (unsigned)b);
+        usb_debug_printf("ui_maxpass at_ms=%lu mode=%u branch=%s us=%lu\r\n",
+                         (unsigned long)ui_maxpass_at_ms, (unsigned)ui_maxpass_mode,
+                         br, (unsigned long)ui_maxpass_us);
+    }
     /* stage-295: view, pool owner (shmem_owner_t: 0 free, 1 FFT, 2 persistence),
      * the record snapshot (takes / copies redone / still torn after 3). */
     usb_debug_printf("scope_pool view=%u persist=%u owner=%u transitions=%lu refused=%lu "

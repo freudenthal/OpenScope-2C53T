@@ -312,7 +312,8 @@ Calculates expected resistance from color bands, then compares against measured 
 
 ### About Screen (depth 2)
 
-Shows device info, pool status, heap free, license. **MENU** or **OK** to go back.
+Shows the build (`Build <git rev>  API <n>`, the same rev and API level as the shell
+`version` command), device info, pool status, heap free, license. **MENU** or **OK** to go back.
 
 ---
 

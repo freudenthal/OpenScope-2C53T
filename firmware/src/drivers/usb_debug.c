@@ -1394,6 +1394,21 @@ static void status_print_reset(void)
         usb_send_str("Stall record: none\r\n");
     }
 
+    /* stage-333: the tasks the health monitor watches. usb_dbg is not one
+     * (G-340): `mode meter`, `fpga reinit` and other commands wait more than
+     * 1.5 s inside fpga.c with no check-in, so registering it would let one
+     * ordinary command reset the unit. */
+    {
+        const task_health_t *t = health_get_tasks();
+        const int n = health_get_count();
+        usb_send_str("Health watch:");
+        for (int i = 0; i < n; i++) {
+            if (t[i].registered)
+                usb_debug_printf(" %s", t[i].name);
+        }
+        usb_send_str(n > 0 ? "\r\n" : " none\r\n");
+    }
+
 #if !defined(GUEST_BUILD) || (defined(OPENSCOPE_WATCHDOG) && OPENSCOPE_WATCHDOG)
     usb_send_str("Watchdog: armed by this image\r\n\r\n");
 #else
@@ -1611,15 +1626,32 @@ static void cmd_status(void)
              * like a bare fact. Exp L: a part that configured successfully STOPS
              * answering SSPI, so id_bit_close < 0 is the success-shaped reading
              * and id_bit_close >= 0 proves the port never closed. */
-            usb_debug_printf(
-                "STATUS(0x41): %08lX  DONE_FINAL(13): %s\r\n"
-                "IDCODE anchor after close: %s\r\n",
-                (unsigned long)sr,
-                ((sr >> 13) & 1u) ? "SET — configured" : "clear — NOT configured",
-                (fpga.probe_id_bit_close < 0)
-                    ? "silent (config port closed — consistent with configured;"
-                      " a dead bus reads the same)"
-                    : "still answering 0x0120681B => port OPEN => NOT configured");
+            /* G-540 (stage-333): after a reset that is not power-on, an
+             * earlier boot configured the part. Its config port is closed, so
+             * this boot's STATUS read returns 0 and the anchor is silent: a
+             * running part, not a failed config. Never print NOT configured
+             * for that case. */
+            extern uint32_t reset_ctrlsts;
+            const bool warm_closed = (sr == 0u) && (fpga.probe_id_bit_close < 0) &&
+                                     !(reset_ctrlsts & (1u << 27));
+            if (warm_closed) {
+                usb_debug_printf(
+                    "STATUS(0x41): %08lX  DONE_FINAL(13): not readable after a %s reset\r\n"
+                    "  (an earlier boot configured the part; its config port reads 0)\r\n"
+                    "IDCODE anchor after close: silent (config port closed by an earlier"
+                    " boot; a dead bus reads the same)\r\n",
+                    (unsigned long)sr, reset_reason_name(reset_ctrlsts));
+            } else {
+                usb_debug_printf(
+                    "STATUS(0x41): %08lX  DONE_FINAL(13): %s\r\n"
+                    "IDCODE anchor after close: %s\r\n",
+                    (unsigned long)sr,
+                    ((sr >> 13) & 1u) ? "SET — configured" : "clear — NOT configured",
+                    (fpga.probe_id_bit_close < 0)
+                        ? "silent (config port closed — consistent with configured;"
+                          " a dead bus reads the same)"
+                        : "still answering 0x0120681B => port OPEN => NOT configured");
+            }
 
             usb_debug_printf("\r\n=== H2 Bitstream Upload ===\r\n"
                              "Bytes sent: %lu / 115638\r\n"

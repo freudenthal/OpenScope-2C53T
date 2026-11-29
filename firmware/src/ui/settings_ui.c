@@ -16,7 +16,14 @@
 #include "math_channel.h"
 #include "component_test.h"
 #include "shared_mem.h"
+#include "esp_comm.h"     /* ESP_API_LEVEL */
 #include <stdio.h>
+
+/* Build identity for About (stage-333): the Makefile C_DEFS give the Git rev;
+ * the fallback matches usb_debug.c. */
+#ifndef OPENSCOPE_GIT_REV
+#define OPENSCOPE_GIT_REV "unknown"
+#endif
 
 /* Top-level menu items */
 static const char *settings_items[SETTINGS_ITEM_COUNT] = {
@@ -204,7 +211,12 @@ static void draw_settings_about(void)
 
     font_draw_string(MENU_LEFT, y, "OpenScope 2C53T", th->text_primary, bg, &font_medium);
     y += 22;
-    font_draw_string(MENU_LEFT, y, "Custom Firmware v0.2", fg, bg, &font_medium);
+    {
+        char build[40];
+        snprintf(build, sizeof(build), "Build %s  API %u",
+                 OPENSCOPE_GIT_REV, (unsigned)ESP_API_LEVEL);
+        font_draw_string(MENU_LEFT, y, build, fg, bg, &font_medium);
+    }
     y += 22;
     font_draw_string(MENU_LEFT, y, "MCU: AT32F403A @240MHz", fg, bg, &font_medium);
     y += 22;

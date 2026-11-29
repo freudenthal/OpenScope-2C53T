@@ -745,6 +745,7 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             popup_and_redraw(dq, pb);
         }
         else if (current_mode == MODE_OSCILLOSCOPE && scope_trig_level_focus) {
+            const int16_t lv_old = ss->trigger.level;
             scope_adjust_trigger_level(ss, 1);
             /* Through the ONE writer of reg 0x08, so the register, the
              * persisted level and the marker cannot diverge. The popup shows
@@ -752,12 +753,18 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
              * the inert-controls lesson is to report the wire, not the
              * setter's intent. */
             const bool lv_ok = fpga_apply_trigger_level(ss->trigger.level);
+            /* stage-333: a refused write changed nothing on the FPGA, so put the
+             * old value back: the state, the label and the popup show what is in
+             * force, not what was asked for. */
+            if (!lv_ok)
+                ss->trigger.level = lv_old;
             snprintf(pb, sizeof(pb), lv_ok ? "Trig %+d  code %u" : "Trig %+d  NOT SET",
                      ss->trigger.level, (unsigned)fpga_acq_trig_code_get());
             popup_and_redraw(dq, pb);
         }
         else if (current_mode == MODE_OSCILLOSCOPE) {
             channel_state_t *ch = (active_channel == 0) ? &ss->ch1 : &ss->ch2;
+            const uint8_t vd_old = ch->vdiv_idx;
             scope_adjust_vdiv(ch, 1);
             /* Push it to the RELAYS. Before 2026-08-20 (EXP-19) this line did
              * not exist and the button only changed the label and the
@@ -766,6 +773,8 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
              * it prints a confidently wrong VOLTAGE. */
             const bool vd_ok = fpga_apply_vdiv((uint8_t)(active_channel + 1),
                                                ch->vdiv_idx);
+            if (!vd_ok)
+                ch->vdiv_idx = vd_old;   /* stage-333: as for the level */
             /* Same derived label the status bar shows — see scope_cal.h.
              * Two different volts/div strings for one range would be worse
              * than the wrong one we replaced. */
@@ -837,6 +846,7 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             popup_and_redraw(dq, pb);
         }
         else if (current_mode == MODE_OSCILLOSCOPE && scope_trig_level_focus) {
+            const int16_t lv_old = ss->trigger.level;
             scope_adjust_trigger_level(ss, -1);
             /* Through the ONE writer of reg 0x08, so the register, the
              * persisted level and the marker cannot diverge. The popup shows
@@ -844,12 +854,18 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
              * the inert-controls lesson is to report the wire, not the
              * setter's intent. */
             const bool lv_ok = fpga_apply_trigger_level(ss->trigger.level);
+            /* stage-333: a refused write changed nothing on the FPGA, so put the
+             * old value back: the state, the label and the popup show what is in
+             * force, not what was asked for. */
+            if (!lv_ok)
+                ss->trigger.level = lv_old;
             snprintf(pb, sizeof(pb), lv_ok ? "Trig %+d  code %u" : "Trig %+d  NOT SET",
                      ss->trigger.level, (unsigned)fpga_acq_trig_code_get());
             popup_and_redraw(dq, pb);
         }
         else if (current_mode == MODE_OSCILLOSCOPE) {
             channel_state_t *ch = (active_channel == 0) ? &ss->ch1 : &ss->ch2;
+            const uint8_t vd_old = ch->vdiv_idx;
             scope_adjust_vdiv(ch, -1);
             /* Push it to the RELAYS. Before 2026-08-20 (EXP-19) this line did
              * not exist and the button only changed the label and the
@@ -858,6 +874,8 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
              * it prints a confidently wrong VOLTAGE. */
             const bool vd_ok = fpga_apply_vdiv((uint8_t)(active_channel + 1),
                                                ch->vdiv_idx);
+            if (!vd_ok)
+                ch->vdiv_idx = vd_old;   /* stage-333: as for the level */
             /* Same derived label the status bar shows — see scope_cal.h.
              * Two different volts/div strings for one range would be worse
              * than the wrong one we replaced. */
@@ -957,6 +975,7 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             popup_and_redraw(dq, pb);
         }
         else if (current_mode == MODE_OSCILLOSCOPE) {
+            const uint8_t tb_old = ss->timebase_idx;
             scope_adjust_timebase(ss, -1);
             /* Push it to the FPGA. Before 2026-08-19 this line did not exist
              * and the button only relabelled the axis while the hardware kept
@@ -965,6 +984,8 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
              * fails the rate did NOT change, so say so rather than print a
              * label for a rate that is not in force. */
             const bool tb_ok = fpga_apply_timebase(ss->timebase_idx);
+            if (!tb_ok)
+                ss->timebase_idx = tb_old;   /* stage-333: as for the level */
             char tb[12];
             scope_timebase_label(ss->timebase_idx, tb, sizeof(tb));
             /* Short on purpose: pb is 24 bytes and a truncated warning is
@@ -1038,6 +1059,7 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             popup_and_redraw(dq, pb);
         }
         else if (current_mode == MODE_OSCILLOSCOPE) {
+            const uint8_t tb_old = ss->timebase_idx;
             scope_adjust_timebase(ss, 1);
             /* Push it to the FPGA. Before 2026-08-19 this line did not exist
              * and the button only relabelled the axis while the hardware kept
@@ -1046,6 +1068,8 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
              * fails the rate did NOT change, so say so rather than print a
              * label for a rate that is not in force. */
             const bool tb_ok = fpga_apply_timebase(ss->timebase_idx);
+            if (!tb_ok)
+                ss->timebase_idx = tb_old;   /* stage-333: as for the level */
             char tb[12];
             scope_timebase_label(ss->timebase_idx, tb, sizeof(tb));
             /* Short on purpose: pb is 24 bytes and a truncated warning is

@@ -1155,7 +1155,8 @@ int main(void)
      * posture as EARLY as possible (right after the GPIO clocks) to minimise
      * the float window. Round 1 left these floating through ~2 s of init, which
      * knocked the FPGA out of continuous-capture; we caught one buffer then it
-     * went idle. Restore PC6(SPI-en)=HIGH, PB11(active)=HIGH, PC11(meter mux)=LOW
+     * went idle. Restore PC6 (FPGA supply switch)=HIGH, PB11(active)=HIGH,
+     * PC11(meter mux)=LOW
      * (scope posture) before anything else. See docs/fpga_warm_handoff_test.md. */
     GPIOC->cfglr = (GPIOC->cfglr & ~(0xFu << 24)) | (0x3u << 24); /* PC6 PP 50MHz */
     GPIOC->scr   = (1u << 6);                                     /* PC6 HIGH */

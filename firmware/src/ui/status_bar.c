@@ -14,7 +14,14 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "at32f403a_407.h"
+#include "esp_comm.h"     /* ESP_API_LEVEL */
 #include <stdio.h>
+
+/* Build identity for the text splash (stage-333): the Makefile C_DEFS give the Git rev;
+ * the fallback matches usb_debug.c. */
+#ifndef OPENSCOPE_GIT_REV
+#define OPENSCOPE_GIT_REV "unknown"
+#endif
 
 /* Track whether status bar has been drawn once (first draw needs full clear) */
 static uint8_t status_bar_drawn = 0;
@@ -243,8 +250,13 @@ void draw_splash(void)
                             COLOR_CYAN, COLOR_BLACK, &font_large);
 
     /* Version */
-    font_draw_string_center(LCD_WIDTH / 2, 85, "Custom Firmware v0.1",
-                            COLOR_WHITE, COLOR_BLACK, &font_medium);
+    {
+        char build[40];
+        snprintf(build, sizeof(build), "Build %s  API %u",
+                 OPENSCOPE_GIT_REV, (unsigned)ESP_API_LEVEL);
+        font_draw_string_center(LCD_WIDTH / 2, 85, build,
+                                COLOR_WHITE, COLOR_BLACK, &font_medium);
+    }
 
     /* Hardware info */
     font_draw_string_center(LCD_WIDTH / 2, 125, "AT32F403A | FreeRTOS",

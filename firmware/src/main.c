@@ -158,6 +158,9 @@ void startup_mode_adjust(int dir)
     startup_mode_set((startup_mode_t)(next % STARTUP_COUNT));
 }
 
+#if !FPGA_WARM_HANDOFF_TEST
+/* Same #if as its one caller in main() (I-100, stage-329): the warm-handoff
+ * and coldtrace builds always boot into the scope. */
 static device_mode_t startup_target_mode(void)
 {
     switch (startup_mode) {
@@ -168,6 +171,7 @@ static device_mode_t startup_target_mode(void)
         return MODE_OSCILLOSCOPE;
     }
 }
+#endif
 
 #ifdef FEATURE_FFT
 volatile scope_view_t scope_view = SCOPE_VIEW_TIME;

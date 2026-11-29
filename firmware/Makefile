@@ -766,7 +766,7 @@ $(BUILD_DIR)/test_siggen: tests/test_siggen.c src/dsp/siggen_wave.c src/dsp/sigg
 test-siggen: $(BUILD_DIR)/test_siggen
 	$<
 
-.PHONY: all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-fft-live test-trig-edge test-acq-cfg test-mask-pf test-fuse test-meter-groups test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-coldtrace-usbtask guest-coldtrace-hwspi-usbtask guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter guest-coldtrace-faulttest guest-coldtrace-siggen test-bode test-shmem-layout test-siggen
+.PHONY: all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-fft-live test-trig-edge test-acq-cfg test-mask-pf test-fuse test-meter-groups test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-coldtrace-usbtask guest-coldtrace-hwspi-usbtask guest-bringup-bb-faithful fpga-alt-header guest-coldtrace guest-coldtrace-meter guest-coldtrace-faulttest guest-coldtrace-siggen test-bode test-shmem-layout test-siggen
 
 # Bode sweep maths (step frequency, gain/phase, -3 dB bandwidth) and
 # bode_init(), which since the 2026-11-11 RAM diet fills a caller-owned result
@@ -1198,16 +1198,21 @@ guest-coldtrace-usart: clean all
 # set on the unit, so RTT can never be read; the image keeps 1,224 B of RAM.
 # stage-270: -DFPGA_METER_SUBMODES=1 (every meter function; the acceptance test
 # in the guest-coldtrace-meter comment below passed on unit #1, 2026-11-25).
-guest-coldtrace: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1 -DFPGA_SIGGEN_DAC2=1
+# stage-329: the shipping flag set is defined ONCE here. guest-coldtrace,
+# -faulttest, -siggen and -meter all use it, so a test variant cannot drift from
+# the image it tests. The experiment images further down keep their own flags.
+COLDTRACE_CFLAGS := -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1 -DFPGA_SIGGEN_DAC2=1
+guest-coldtrace: CFLAGS += $(COLDTRACE_CFLAGS)
 guest-coldtrace: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace: clean all
 
-# Stage-160 (2026-11-23) fault-path test image. guest-coldtrace (watchdog on)
-# plus the shell command `faulttest <n> [delay_s]` (usb_debug.c, FAULT_SELFTEST
+# Stage-160 (2026-11-23) fault-path test image. guest-coldtrace
+# (COLDTRACE_CFLAGS since stage-329; before it, this target lacked
+# FPGA_METER_SUBMODES, OPENSCOPE_NO_RTT and FPGA_SIGGEN_DAC2) plus the shell command `faulttest <n> [delay_s]` (usb_debug.c, FAULT_SELFTEST
 # == 2): 1 UsageFault, 2 stack overflow, 3 display task stall, 4 failed 64 KB
 # allocation. Every test except 4 resets the unit. Never leave a unit on this
 # image; the shipping guest-coldtrace has no faulttest command.
-guest-coldtrace-faulttest: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DOPENSCOPE_WATCHDOG=1 -DFAULT_SELFTEST=2
+guest-coldtrace-faulttest: CFLAGS += $(COLDTRACE_CFLAGS) -DFAULT_SELFTEST=2
 guest-coldtrace-faulttest: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace-faulttest: clean all
 
@@ -1216,7 +1221,7 @@ guest-coldtrace-faulttest: clean all
 # and the shell command `siggen`; stage-282 folded it into guest-coldtrace.
 # This target is guest-coldtrace plus FPGA_SIGGEN_PROBE=1: the bench probe
 # `dac2` (a static DAC2 level), never on a shipping image.
-guest-coldtrace-siggen: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1 -DFPGA_SIGGEN_DAC2=1 -DFPGA_SIGGEN_PROBE=1
+guest-coldtrace-siggen: CFLAGS += $(COLDTRACE_CFLAGS) -DFPGA_SIGGEN_PROBE=1
 guest-coldtrace-siggen: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace-siggen: clean all
 
@@ -1244,9 +1249,11 @@ guest-coldtrace-siggen: clean all
 #
 # stage-270 (2026-11-25, unit #1): steps 1-4 PASS, and 10 of 10 meter -> scope
 # round trips kept SPI3 OK climbing and CH1 1 kHz within 2 %. The flag is now
-# in guest-coldtrace; this name stays for the same flags (same code, its own
-# OPENSCOPE_BUILD_TARGET string), so old notes and scripts still build.
-guest-coldtrace-meter: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DFPGA_METER_SUBMODES=1 -DOPENSCOPE_WATCHDOG=1 -DOPENSCOPE_NO_RTT=1
+# in guest-coldtrace. stage-329: this target is an ALIAS, kept for old notes,
+# scripts, specifications.md section 20 and the README: the same
+# COLDTRACE_CFLAGS, no flag of its own, only its own OPENSCOPE_BUILD_TARGET
+# string. (Until stage-329 it lacked FPGA_SIGGEN_DAC2.)
+guest-coldtrace-meter: CFLAGS += $(COLDTRACE_CFLAGS)
 guest-coldtrace-meter: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace-meter: clean all
 
@@ -1263,6 +1270,7 @@ guest-coldtrace-hwspi: clean all
 # pull-up, with the USB IRQ masked by the pre-scheduler BASEPRI through
 # fpga_init(), is why CDC does not enumerate on some builds (G-40). Never the
 # shipping image without a user decision.
+# stage-155 flag set on purpose; not derived (stage-329).
 guest-coldtrace-usbtask: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DUSB_CONNECT_IN_TASK=1
 guest-coldtrace-usbtask: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace-usbtask: clean all

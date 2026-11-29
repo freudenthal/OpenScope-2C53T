@@ -1663,21 +1663,6 @@ static uint8_t fpga_scope_channel_mask(const scope_state_t *ss)
     return mask ? mask : 0x01;
 }
 
-static uint8_t fpga_scope_primary_range(const scope_state_t *ss)
-{
-    const channel_state_t *ch;
-
-    if (ss->trigger.source == TRIG_SRC_CH2 && ss->ch2.enabled) {
-        ch = &ss->ch2;
-    } else if (ss->ch1.enabled) {
-        ch = &ss->ch1;
-    } else {
-        ch = &ss->ch2;
-    }
-
-    return (ch->vdiv_idx < VDIV_COUNT) ? ch->vdiv_idx : (VDIV_COUNT - 1);
-}
-
 /* ═══════════════════════════════════════════════════════════════════
  * Per-channel coarse analog front end (relay / attenuator bank)
  *
@@ -2783,6 +2768,26 @@ static void fpga_meter_poll_task(void *pv)
     }
 }
 
+#if !(FPGA_BUS_RELEASED_BOOT || FPGA_WARM_HANDOFF_TEST || FPGA_USART_SILENT_SCOPE)
+/* fpga_scope_primary_range(), fpga_meter_adc_select_byte() and
+ * fpga_preacq_command_byte(): their callers (fpga_meter_adc_sampler_task(),
+ * fpga_acquisition_task(), the post-H2 trigger helpers) are all under this
+ * #if, so they are too (I-100, stage-329). */
+static uint8_t fpga_scope_primary_range(const scope_state_t *ss)
+{
+    const channel_state_t *ch;
+
+    if (ss->trigger.source == TRIG_SRC_CH2 && ss->ch2.enabled) {
+        ch = &ss->ch2;
+    } else if (ss->ch1.enabled) {
+        ch = &ss->ch1;
+    } else {
+        ch = &ss->ch2;
+    }
+
+    return (ch->vdiv_idx < VDIV_COUNT) ? ch->vdiv_idx : (VDIV_COUNT - 1);
+}
+
 static uint8_t fpga_meter_adc_select_byte(void)
 {
     if (fpga_meter_adc_selector_override >= 0 &&
@@ -2808,6 +2813,7 @@ static uint8_t fpga_preacq_command_byte(void)
     uint8_t voltage_range = fpga_scope_primary_range(ss) & 0x7F;
     return (uint8_t)(0x80 | voltage_range);
 }
+#endif
 
 /* Private post-H2 boot queue tags.
  * These values intentionally do not overlap with normal acquisition trigger bytes
@@ -2821,6 +2827,15 @@ enum {
     FPGA_POST_H2_TRIGGER_STATUS = 0xF5u,
 };
 
+static uint8_t fpga_stock_trigger_edge_byte(void)
+{
+    const scope_state_t *ss = scope_state_get();
+    return (uint8_t)ss->trigger.edge;
+}
+
+#if !(FPGA_BUS_RELEASED_BOOT || FPGA_WARM_HANDOFF_TEST || FPGA_USART_SILENT_SCOPE)
+/* The post-H2 trigger helpers: only fpga_acquisition_task() calls them, so
+ * they share its #if (I-100, stage-329). */
 static bool fpga_is_stock_post_h2_spi3_trigger(uint8_t trigger)
 {
     return trigger == FPGA_POST_H2_TRIGGER_FAST_TB ||
@@ -2834,12 +2849,6 @@ static uint8_t fpga_stock_timebase_byte(void)
 {
     const scope_state_t *ss = scope_state_get();
     return ss->timebase_idx;
-}
-
-static uint8_t fpga_stock_trigger_edge_byte(void)
-{
-    const scope_state_t *ss = scope_state_get();
-    return (uint8_t)ss->trigger.edge;
 }
 
 static uint8_t fpga_post_h2_trigger_diag_index(uint8_t trigger_byte)
@@ -2950,6 +2959,7 @@ static void fpga_run_stock_post_h2_spi3_trigger(uint8_t trigger_byte)
     fpga.spi3_probing = false;
     fpga.post_h2_spi3_boot_run_count++;
 }
+#endif
 
 static void fpga_enqueue_stock_post_h2_spi3_boot_triggers(void)
 {
@@ -2972,6 +2982,9 @@ static void fpga_enqueue_stock_post_h2_spi3_boot_triggers(void)
     }
 }
 
+#if !(FPGA_BUS_RELEASED_BOOT || FPGA_WARM_HANDOFF_TEST || FPGA_USART_SILENT_SCOPE)
+/* Same #if as the one xTaskCreate() of this task, the stock-path branch of
+ * fpga_create_tasks() (I-100, stage-329). */
 /*
  * Meter ADC Waveform Sampler
  *
@@ -3036,6 +3049,7 @@ static void fpga_meter_adc_sampler_task(void *pv)
         }
     }
 }
+#endif
 
 /*
  * SPI3 Acquisition Task (fpga equivalent)
@@ -3147,6 +3161,10 @@ static void fpga_acq_frames_commit_as(uint8_t rate_idx, uint8_t vdiv1, uint8_t v
     acq_frame_gen++;                                   /* even: stable */
 }
 
+#if !(FPGA_BUS_RELEASED_BOOT || FPGA_WARM_HANDOFF_TEST || FPGA_USART_SILENT_SCOPE)
+/* fpga_acq_frames_commit(), fpga_acq_publish() and fpga_acquisition_task():
+ * the same #if as the one xTaskCreate() of the task, the stock-path branch of
+ * fpga_create_tasks() (I-100, stage-329). */
 static void fpga_acq_frames_commit(void)
 {
     fpga_acq_frames_commit_as(acq_rate_idx, acq_relay_range[0], acq_relay_range[1]);
@@ -3402,6 +3420,7 @@ static void fpga_acquisition_task(void *pv)
         fpga.spi3_probing = false;
     }
 }
+#endif
 
 /* ── Per-mode GPIO posture (2026-08-17) ──────────────────────────────────
  *
@@ -4146,7 +4165,6 @@ static uint8_t fpga_warmtest_read_channel(uint8_t opcode, volatile uint8_t *buf)
 static void fpga_warmtest_acq_task(void *pv)
 {
     (void)pv;
-    uint32_t edges_consumed = 0;   /* pc0_edges value at our last pair read */
     /* EXP-43 (2026-09-14): a READ is what starts a capture (EXP-41), so a
      * triggered mode that waits for an edge before its first read waits
      * forever — NORMAL froze at level 0 on the bench with zero edges and
@@ -4371,7 +4389,6 @@ static void fpga_warmtest_acq_task(void *pv)
             vTaskDelay(pdMS_TO_TICKS(1));
             triggered = (fpga.pc0_edges != edges_before);
         }
-        edges_consumed = fpga.pc0_edges;
         bool first_read = !capture_in_flight;
         capture_in_flight = true;
         if (triggered || first_read) {

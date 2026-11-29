@@ -117,6 +117,12 @@ BUILDS = (
     # bootloader, -DGUEST_BUILD. Every bench session runs this one.
     BuildSpec("guest", FIRMWARE, ["make", "guest"], "build-gate-guest", "firmware.bin",
               [AT32_LIB, FREERTOS]),
+    # The SHIPPING image (stage-329): what a release publishes and every
+    # flashing stage puts on the unit. COLDTRACE_CFLAGS compiles code no other
+    # spec here does (the bit-bang config path, the warm-handoff acquisition
+    # loop, the DAC2 signal generator), so its warnings need their own ratchet.
+    BuildSpec("guest-coldtrace", FIRMWARE, ["make", "guest-coldtrace"], "build-gate-coldtrace",
+              "firmware.bin", [AT32_LIB, FREERTOS]),
     # -DEMULATOR_BUILD. Compiles a materially different set of code paths
     # (stubbed clock init, tasks compiled out), so it catches breakage the two
     # hardware builds cannot.
@@ -150,11 +156,17 @@ BUILDS = (
 #     of what was run on hardware, and editing one to quiet a warning would
 #     falsify that record for no benefit.
 #
+# `guest-coldtrace` (added stage-329, 2026-11-28) is warning-clean too: its four
+# standing warnings (stage-010 onward: three unused functions and one set-but-
+# unused variable in main.c and fpga.c) were fixed by putting each definition
+# under the #if of its only caller, or removing the dead variable.
+#
 # Entries are normalised: repo-relative path, no line/column numbers. Removing
 # an entry once its warning is fixed is a PASSING change -- prune freely.
 WARNING_BASELINE = {
     "app": set(),
     "guest": set(),
+    "guest-coldtrace": set(),
     "bootloader": set(),
     "hwtest": {
         "firmware/src/attic/hwtest.c: warning: 'power_hold_init' defined but not used [-Wunused-function]",
@@ -328,6 +340,10 @@ class FirmwareBuildTests(unittest.TestCase):
     def test_guest_builds(self) -> None:
         """`make guest` -- the bench image at 0x08007000. Ground rule 5's headline target."""
         self._assert_builds("guest")
+
+    def test_guest_coldtrace_builds(self) -> None:
+        """`make guest-coldtrace` -- the shipping image (stage-329)."""
+        self._assert_builds("guest-coldtrace")
 
     def test_emu_builds(self) -> None:
         """`make emu` -- compiles code paths the hardware builds do not."""

@@ -110,6 +110,17 @@ C_SOURCES += src/fonts/font_xlarge.c
 C_SOURCES += src/fonts/font_huge.c
 C_SOURCES += src/fonts/font_unit.c
 
+# CMSIS-DSP: the sources fft.c's USE_CMSIS_DSP path links (arm_rfft_fast_f32,
+# arm_cmplx_mag_f32, arm_scale_f32), and the tables they compile. fft.c runs
+# only the 4096-point real FFT (fft.h FFT_SIZE), which needs three tables:
+# twiddleCoef_rfft_4096, twiddleCoef_2048 and armBitRevIndexTable2048. Without
+# these defines arm_rfft_fast_init_f32() keeps every length's tables (about
+# 79 KB more flash, stage-335); with them an init at any other length returns
+# ARM_MATH_ARGUMENT_ERROR. The image and test-fft-cmsis use the same list.
+CMSIS_DSP = CMSIS-DSP
+CMSIS_DSP_C_SOURCES = $(CMSIS_DSP)/Source/TransformFunctions/arm_rfft_fast_f32.c                       $(CMSIS_DSP)/Source/TransformFunctions/arm_rfft_fast_init_f32.c                       $(CMSIS_DSP)/Source/TransformFunctions/arm_cfft_f32.c                       $(CMSIS_DSP)/Source/TransformFunctions/arm_cfft_init_f32.c                       $(CMSIS_DSP)/Source/CommonTables/arm_common_tables.c                       $(CMSIS_DSP)/Source/CommonTables/arm_const_structs.c                       $(CMSIS_DSP)/Source/TransformFunctions/arm_cfft_radix8_f32.c                       $(CMSIS_DSP)/Source/ComplexMathFunctions/arm_cmplx_mag_f32.c                       $(CMSIS_DSP)/Source/BasicMathFunctions/arm_scale_f32.c
+CMSIS_TABLE_DEFS = -DARM_DSP_CONFIG_TABLES -DARM_FFT_ALLOW_TABLES                    -DARM_TABLE_TWIDDLECOEF_F32_2048 -DARM_TABLE_BITREVIDX_FLT_2048                    -DARM_TABLE_TWIDDLECOEF_RFFT_F32_4096
+
 # FFT / DSP module
 ifneq ($(findstring FFT,$(FEATURES)),)
   C_SOURCES += src/dsp/fft.c
@@ -117,19 +128,10 @@ ifneq ($(findstring FFT,$(FEATURES)),)
   C_SOURCES += src/dsp/fft_test_signals.c
   FFT_DEFS = -DFEATURE_FFT
   # CMSIS-DSP (optional optimization — auto-detected)
-  CMSIS_DSP = CMSIS-DSP
   ifneq ($(wildcard $(CMSIS_DSP)/Include/arm_math.h),)
-    C_SOURCES += $(CMSIS_DSP)/Source/TransformFunctions/arm_rfft_fast_f32.c
-    C_SOURCES += $(CMSIS_DSP)/Source/TransformFunctions/arm_rfft_fast_init_f32.c
-    C_SOURCES += $(CMSIS_DSP)/Source/TransformFunctions/arm_cfft_f32.c
-    C_SOURCES += $(CMSIS_DSP)/Source/TransformFunctions/arm_cfft_init_f32.c
-    C_SOURCES += $(CMSIS_DSP)/Source/CommonTables/arm_common_tables.c
-    C_SOURCES += $(CMSIS_DSP)/Source/CommonTables/arm_const_structs.c
-    C_SOURCES += $(CMSIS_DSP)/Source/TransformFunctions/arm_cfft_radix8_f32.c
-    C_SOURCES += $(CMSIS_DSP)/Source/ComplexMathFunctions/arm_cmplx_mag_f32.c
-    C_SOURCES += $(CMSIS_DSP)/Source/BasicMathFunctions/arm_scale_f32.c
+    C_SOURCES += $(CMSIS_DSP_C_SOURCES)
     FFT_INCLUDES = -I$(CMSIS_DSP)/Include
-    FFT_DEFS += -DUSE_CMSIS_DSP -DARM_MATH_CM4
+    FFT_DEFS += -DUSE_CMSIS_DSP -DARM_MATH_CM4 $(CMSIS_TABLE_DEFS)
   endif
 endif
 
@@ -705,6 +707,17 @@ $(BUILD_DIR)/test_fft_live: tests/test_fft_live.c src/dsp/fft_live.c src/dsp/fft
 test-fft-live: $(BUILD_DIR)/test_fft_live
 	$<
 
+# The CMSIS-DSP path every image ships: fft.c with -DUSE_CMSIS_DSP, the vendored
+# sources and the image's table defines (stage-335). Init at 4096 succeeds and
+# at 2048 is refused (the trim is in force); 3 tones (one between bins) peak in
+# the right bin and match a reference DFT within 0.05 dB. See
+# tests/test_fft_cmsis.c (holds a C arm_bitreversal_32 for the host).
+$(BUILD_DIR)/test_fft_cmsis: tests/test_fft_cmsis.c src/dsp/fft.c src/dsp/fft.h src/dsp/shared_mem.c                              $(CMSIS_DSP_C_SOURCES) | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -DUSE_CMSIS_DSP $(CMSIS_TABLE_DEFS) 		-Isrc/dsp -I$(CMSIS_DSP)/Include $< src/dsp/fft.c src/dsp/shared_mem.c 		$(CMSIS_DSP_C_SOURCES) -lm -o $@
+
+test-fft-cmsis: $(BUILD_DIR)/test_fft_cmsis
+	$<
+
 $(BUILD_DIR)/test_fuse: tests/test_fuse.c src/ui/fuse_model.c src/ui/fuse_model.h src/ui/fuse_table.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Isrc/ui $< src/ui/fuse_model.c -lm -o $@
 
@@ -861,7 +874,7 @@ HOST_TESTS = test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-m
              test-meter-word-map test-meter-groups test-scope-measure test-scope-cal \
              test-scope-timebase test-scope-cursor test-scope-freq test-fw-loader \
              test-esp-comm test-remote-proto test-usb-ept-flags test-usb-link-policy \
-             test-config-persist test-redraw-gate test-fft-live test-fuse test-trig-edge \
+             test-config-persist test-redraw-gate test-fft-live test-fft-cmsis test-fuse test-trig-edge \
              test-acq-cfg test-mask-pf test-siggen test-bode test-shmem-layout \
              test-automotive test-component test-decode test-decode-kline test-fft \
              test-persistence test-theme test-waterfall-blit test-xy-roll-trend

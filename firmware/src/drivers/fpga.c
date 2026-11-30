@@ -1363,7 +1363,8 @@ void fpga_wire_send_word(uint16_t word, uint32_t delay_ms)
  * the FPGA config-entry path by reproducing stock's USART2 byte stream, not to
  * command the meter -- and their bank words are eight live meter function
  * selectors (DCV, Diode, DC A, DC mA / ACV, Continuity, AC mA, AC A) plus
- * 0x0501 (Auto) and 0x0503 (unmeasured). Obeyed, one `fpga wire entry` would
+ * 0x0501 (a stock activation word; 0x0514 is Auto, stage-270) and 0x0503
+ * (unmeasured). Obeyed, one `fpga wire entry` would
  * walk the SoC through five functions. A word meant for the SoC is sent with
  * `fpga wire words`, which stays obeyed.
  */
@@ -3892,6 +3893,32 @@ void fpga_acq_unrotate_offset_set(int16_t n)  { acq_unrotate_offset = n; }
 int16_t fpga_acq_unrotate_offset_get(void)    { return acq_unrotate_offset; }
 
 #if FPGA_WARM_HANDOFF_TEST
+static void rev_bytes(volatile uint8_t *a, uint32_t lo, uint32_t hi)
+{
+    /* reverse a[lo..hi) */
+    while (hi > lo + 1u) {
+        hi--;
+        const uint8_t t = a[lo];
+        a[lo] = a[hi];
+        a[hi] = t;
+        lo++;
+    }
+}
+
+/* Rotate rec[0..n) left by k in place (k >= n is taken mod n): afterwards
+ * rec[i] is the old rec[(i + k) % n]. Three reversals, so no working buffer
+ * (this used a 1 KB static tmp[] live only inside three memcpys; ported from
+ * fork commit e4891bf2, stage-335). */
+static void trig_edge_rotate_left(volatile uint8_t *rec, uint32_t n, uint32_t k)
+{
+    if (n == 0u) return;
+    k %= n;
+    if (k == 0u) return;
+    rev_bytes(rec, 0u, k);
+    rev_bytes(rec, k, n);
+    rev_bytes(rec, 0u, n);
+}
+
 /* Un-rotate a strobed record into time order (dev plan 2.3, 2026-09-22).
  *
  * The committed record is one continuous 1024-sample segment rotated so its
@@ -3918,7 +3945,6 @@ int16_t fpga_acq_unrotate_offset_get(void)    { return acq_unrotate_offset; }
  * Returns the rotation applied (0..1023), or -1 when none was. */
 static int32_t fpga_acq_unrotate_staging(bool triggered)
 {
-    static uint8_t tmp[FPGA_ADC_BUF_SIZE];
     if (!triggered) return -1;
     volatile uint8_t *bufs[2] = { acq_write_ch1(), acq_write_ch2() };
     uint32_t k = 0;
@@ -3938,12 +3964,9 @@ static int32_t fpga_acq_unrotate_staging(bool triggered)
     }
     if (!acq_unrotate) return (int32_t)k;        /* reported (status), not applied */
     if (k == 0) return 0;
-    for (int c = 0; c < 2; c++) {
-        uint8_t *b = (uint8_t *)bufs[c];
-        memcpy(tmp, b + k, FPGA_ADC_BUF_SIZE - k);
-        memcpy(tmp + (FPGA_ADC_BUF_SIZE - k), b, k);
-        memcpy(b, tmp, FPGA_ADC_BUF_SIZE);
-    }
+    /* In place, no staging buffer. Same result: index 0 becomes the old index k. */
+    for (int c = 0; c < 2; c++)
+        trig_edge_rotate_left(bufs[c], FPGA_ADC_BUF_SIZE, k);
     return (int32_t)k;
 }
 #endif

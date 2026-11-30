@@ -1061,7 +1061,8 @@ void fpga_stock_diag_bridge_dynamic(uint8_t bank_mode);
  * replays -- fpga_wire_entry(), fpga_wire_scope_sequence() and the stock-diag
  * bridges -- send their words UNOBEYED: they probe the FPGA config-entry path
  * with stock's byte stream, and their bank words are eight live meter
- * selectors plus 0x0501 (Auto) and 0x0503 (unmeasured). Shell only. */
+ * selectors plus 0x0501 (a stock activation word; 0x0514 is Auto, stage-270)
+ * and 0x0503 (unmeasured). Shell only. */
 void fpga_wire_send_word(uint16_t word, uint32_t delay_ms);
 void fpga_wire_entry(uint8_t bank_mode);
 void fpga_wire_scope_sequence(uint8_t bank_mode);

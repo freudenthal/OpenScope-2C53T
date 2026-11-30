@@ -19,7 +19,7 @@ import threading
 from typing import List, Optional
 
 from . import proto
-from .device import Device, DeviceError, Nak
+from .device import Device, DeviceError, Nak, ShellRefused
 from .link import NoDevice
 from .screen import png_bytes
 
@@ -51,7 +51,7 @@ class ScopeSession:
             except NoDevice as e:
                 self._dev = None
                 raise RuntimeError(f"{e}. Is the scope plugged in and running OpenScope?") from None
-            except Nak as e:
+            except (Nak, ShellRefused) as e:     # the device answered / nothing was sent: keep it
                 raise RuntimeError(str(e)) from None
             except (DeviceError, proto.ProtocolError, OSError) as e:
                 self._drop()        # the next call reopens instead of reusing a dead port

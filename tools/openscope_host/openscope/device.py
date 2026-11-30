@@ -59,6 +59,11 @@ class _WriteFailed(DeviceError):
         super().__init__(msg)
 
 
+class ShellRefused(DeviceError):
+    """Device.shell() refused a line on the SHELL_REFUSED rules (stage-336).
+    Nothing was sent, and the port is fine: callers keep the Device."""
+
+
 # Queries: re-sending after a lost reply cannot change the instrument.
 # The M6 sets carry ABSOLUTE values (a code, a range, a mode), never steps:
 # applying one twice leaves the same state as once, so they may be re-sent too.
@@ -80,6 +85,48 @@ IDEMPOTENT = frozenset({proto.CMD_PING, proto.CMD_STATUS, proto.CMD_GET_METER,
 # is re-sent after a replug only if it is on this list (the MCP server also
 # uses it as its default allowlist).
 READ_ONLY_SHELL = ("version", "status", "uptime", "usbstat", "fwstat", "help")
+
+# Shell lines no host path sends (stage-336). Device.shell() refuses them
+# before any byte goes out, so the library, the CLI and the MCP server (also
+# with --allow-raw-shell) share one list. The firmware keeps the commands
+# (decisions.md §160, C-07); a raw terminal on the port is not guarded.
+#   cal restore, mem write: write the cal page / any address (I-40).
+#   fpga configbb: bit-bang FPGA config in guest-coldtrace (G-330).
+#   fpga reinit with a reset-pin option a..e<n> (c9 = PC9, the power hold).
+#   mem read of more than 64 words (I-90; the firmware caps it at 64 too).
+SHELL_REFUSED = ("cal restore", "mem write", "fpga configbb")
+MEM_READ_MAX_WORDS = 64
+_RESET_PIN = re.compile(r"[a-e][0-9]+")
+_COUNT = re.compile(r"[+-]?[0-9]+")
+
+
+def shell_refusal(line: str) -> Optional[str]:
+    """Why `line` must not be sent to the unit, or None. Matched wider than the
+    firmware does (it is case-sensitive, one space): lower case, whitespace
+    collapsed."""
+    norm = " ".join(line.lower().split())
+    for cmd in SHELL_REFUSED:
+        if norm == cmd or norm.startswith(cmd + " "):
+            why = "G-330" if cmd == "fpga configbb" else "I-40"
+            return f"'{cmd}' is a write command no host path sends, {why}"
+    tok = norm.split(" ")
+    if tok[:2] == ["fpga", "reinit"]:
+        pins = [t for t in tok[2:] if _RESET_PIN.fullmatch(t)]
+        if pins:
+            return (f"'fpga reinit' with reset-pin option {pins[0]} can pulse a pin such as "
+                    "PC9, the power hold")
+    if tok[:2] == ["mem", "read"] and len(tok) >= 4:
+        n = tok[3]
+        if n.startswith("0x"):
+            try:
+                count = int(n, 16)
+            except ValueError:
+                count = None
+        else:
+            count = int(n, 10) if _COUNT.fullmatch(n) else None
+        if count is not None and not 0 <= count <= MEM_READ_MAX_WORDS:
+            return f"'mem read' of {n} words; at most {MEM_READ_MAX_WORDS}, I-90"
+    return None
 
 
 SCREEN_HDR = re.compile(
@@ -498,6 +545,10 @@ class Device:
             raise ValueError("one command per call")
         if not line.isascii():
             raise ValueError("shell lines are ASCII only")
+        why = shell_refusal(line)
+        if why is not None:
+            raise ShellRefused(f"refused: '{line}' is never sent to the unit ({why}); "
+                               "nothing was sent")
         self._ensure_verified()
         try:
             return self._shell_once(line, timeout)

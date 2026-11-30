@@ -107,6 +107,18 @@ class TestSession(unittest.TestCase):
         s, _ = session(allow_raw=True)
         self.assertIn("Unknown command", s.shell("spi3 opread 41 4"))
 
+    def test_raw_shell_still_refuses_the_refuse_list(self):
+        """stage-336: --allow-raw-shell does not lift Device.shell()'s refuse list,
+        and a refusal keeps the device (no drop)."""
+        s, d = session(allow_raw=True)
+        with self.assertRaises(RuntimeError) as cm:
+            s.shell("fpga configbb")
+        self.assertIn("refused: 'fpga configbb'", str(cm.exception))
+        self.assertEqual(bytes(d.link.shell_seen), b"", "a refused line reached the device")
+        self.assertIs(s._dev, d, "a refusal must not drop the device")
+        self.assertIn("OpenScope 2C53T", s.shell("version"))
+        self.assertIs(s._dev, d)
+
     def test_no_device_is_an_explanation(self):
         def boom(port):
             raise NoDevice("no OpenScope found on USB 2e3c:5740 (AT32 VCP)")

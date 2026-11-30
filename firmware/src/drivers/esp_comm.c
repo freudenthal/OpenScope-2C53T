@@ -731,6 +731,14 @@ static uint8_t wire_probe(uint8_t factor)
     return (factor == 10u) ? 10u : 1u;
 }
 
+/* stage-351: 0 DC or 1 AC. The firmware never holds GND in force (the keys
+ * and SET_COUPLING refuse it; a restored GND is put back to DC at boot), so
+ * anything but AC is the DC the relay defaults to. */
+static uint8_t wire_coupling(uint8_t coupling)
+{
+    return (coupling == 1u) ? 1u : 0u;
+}
+
 static void handle_get_scope_state(const esp_packet_t *pkt)
 {
     esp_scope_state_t s;
@@ -761,6 +769,8 @@ static void handle_get_scope_state(const esp_packet_t *pkt)
     put_scope_channel(&out[28], &s.ch[1]);
     out[36] = wire_probe(s.ch[0].probe);        /* stage-086 append */
     out[37] = wire_probe(s.ch[1].probe);
+    out[38] = wire_coupling(s.ch[0].coupling);  /* stage-351 append */
+    out[39] = wire_coupling(s.ch[1].coupling);
     esp_comm_send_response(ESP_RSP_SCOPE_STATE, out, ESP_SCOPE_STATE_LEN);
 }
 
@@ -969,6 +979,18 @@ static void handle_set_probe(const esp_packet_t *pkt)
         return;
     }
     ctrl_reply(control_ops->set_probe(pkt->payload[0], pkt->payload[1]));
+}
+
+/* stage-351: GND (2) is BAD_ARG, as on the keys: no ground path is known. */
+static void handle_set_coupling(const esp_packet_t *pkt)
+{
+    if (!ctrl_len_ok(pkt, 2, control_ops && control_ops->set_coupling))
+        return;
+    if ((pkt->payload[0] != 1 && pkt->payload[0] != 2) || pkt->payload[1] > 1) {
+        esp_comm_send_nak(ESP_ERR_BAD_ARG);
+        return;
+    }
+    ctrl_reply(control_ops->set_coupling(pkt->payload[0], pkt->payload[1]));
 }
 
 static void handle_set_mode(const esp_packet_t *pkt)
@@ -1251,6 +1273,7 @@ void esp_comm_process(const esp_packet_t *pkt)
     case ESP_CMD_SET_METER_MODE:    handle_set_meter_mode(pkt); break;
     case ESP_CMD_GET_SIGGEN:        handle_get_siggen(pkt); break;
     case ESP_CMD_SET_SIGGEN:        handle_set_siggen(pkt); break;
+    case ESP_CMD_SET_COUPLING:      handle_set_coupling(pkt); break;
 #if ESP_COMM_TRANSFER_STUBS
     /* ESP32 co-processor staging. The flash writes are still TODO, so these
      * are compiled only where that is understood (the legacy flow tests). */

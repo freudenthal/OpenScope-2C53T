@@ -152,6 +152,15 @@ static esp_ctrl_result_t ctl_set_probe(uint8_t ch, uint8_t f)
     probe_calls++; probe_ch_seen = ch; probe_factor_seen = f;
     return ESP_CTRL_OK;
 }
+/* stage-351 */
+static int coupling_calls;
+static uint8_t coupling_ch_seen, coupling_seen;
+static esp_ctrl_result_t coupling_result;
+static esp_ctrl_result_t ctl_set_coupling(uint8_t ch, uint8_t c)
+{
+    coupling_calls++; coupling_ch_seen = ch; coupling_seen = c;
+    return coupling_result;
+}
 static int meter_fn_calls;
 static uint8_t meter_fn_seen;
 static esp_ctrl_result_t meter_fn_result;
@@ -196,6 +205,7 @@ static const esp_control_ops_t ctl_ops = {
     .set_meter_function = ctl_set_meter_function,
     .get_siggen = ctl_get_siggen,
     .set_siggen = ctl_set_siggen,
+    .set_coupling = ctl_set_coupling,
 };
 /* SET_SIGGEN needs get_siggen too (the reply): a table without it refuses. */
 static const esp_control_ops_t ctl_ops_no_get_siggen = {
@@ -234,6 +244,7 @@ static void desc_defaults(void)
     fake_state.ch[0].probe = 10;
     fake_state.ch[1].probe = 1;
     probe_calls = 0; probe_ch_seen = probe_factor_seen = 0;
+    coupling_calls = 0; coupling_ch_seen = coupling_seen = 0xEE; coupling_result = ESP_CTRL_OK;
     siggen_defaults();
 }
 
@@ -907,6 +918,9 @@ static int request(uint8_t cmd, const uint8_t *p, uint16_t n, uint8_t *out, uint
     return take(&off, out, outn);
 }
 
+/* reply = NAK with this error (moved up for stage-351's test_set_coupling) */
+static bool nak_is(int rsp, const uint8_t *pl, uint8_t err) { return rsp == ESP_RSP_NAK && pl[0] == err; }
+
 static void test_description_layout(void)
 {
     uint8_t pl[512]; uint16_t n = 0;
@@ -957,7 +971,7 @@ static void test_description_layout(void)
             seen |= 16;
             CHECK(len == 12 + 2 + 16 + 14 + 1, "identity len = bytes written");
             CHECK(d[0] == 0xA0 && d[11] == 0xAB, "uid bytes in order");
-            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 5, "api level 5 (stage-320)");
+            CHECK(rd_u16(d + 12) == ESP_API_LEVEL && ESP_API_LEVEL == 6, "api level 6 (stage-351)");
             CHECK(d[44] == ESP_DESC_ID_FLAG_SAFE_INSTALLER && ESP_DESC_ID_FLAG_SAFE_INSTALLER == 1u,
                   "flags after the rev: bit 0 safe installer (stage-320)");
             CHECK(d[14] == 15 && memcmp(d + 15, "guest-coldtrace", 15) == 0, "target");
@@ -1347,11 +1361,59 @@ static void test_scope_state_probe_append(void)
     reset();
     esp_comm_set_control_provider(&ctl_ops);
     CHECK(request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n) == ESP_RSP_SCOPE_STATE, "SCOPE_STATE reply");
-    CHECK(n == 38 && pl[0] == 1 && pl[1] == 38, "still v1, length byte 38");
+    CHECK(n == 40 && pl[0] == 1 && pl[1] == 40, "still v1, length byte 40 (stage-351)");
     CHECK(pl[36] == 10 && pl[37] == 1, "probe CH1 10, CH2 1");
     fake_state.ch[1].probe = 0;
     request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n);
     CHECK(pl[37] == 1, "a provider 0 is sent as 1");
+}
+
+/* stage-351: SET_COUPLING and the SCOPE_STATE coupling bytes. */
+static void test_set_coupling(void)
+{
+    uint8_t pl[64]; uint16_t n = 0;
+    static const uint8_t good[][2] = { {1, 0}, {1, 1}, {2, 0}, {2, 1} };
+    static const uint8_t bad[][2] = { {0, 0}, {3, 1}, {1, 2}, {2, 2}, {1, 3}, {2, 255}, {255, 0} };
+    static const uint8_t three[3] = { 1, 1, 0 };
+    reset();
+    esp_comm_set_control_provider(&ctl_ops);
+    for (unsigned i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        CHECK(request(ESP_CMD_SET_COUPLING, good[i], 2, pl, &n) == ESP_RSP_ACK && n == 0, "SET_COUPLING ACK");
+        CHECK(coupling_ch_seen == good[i][0] && coupling_seen == good[i][1], "provider got the args");
+    }
+    CHECK(coupling_calls == 4, "4 calls");
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(nak_is(request(ESP_CMD_SET_COUPLING, bad[i], 2, pl, &n), pl, ESP_ERR_BAD_ARG),
+              "SET_COUPLING channel / coupling (GND 2 too): BAD_ARG");
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, good[0], 1, pl, &n), pl, ESP_ERR_BAD_LENGTH), "1 byte: BAD_LENGTH");
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, three, 3, pl, &n), pl, ESP_ERR_BAD_LENGTH), "3 bytes: BAD_LENGTH");
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, 0, 0, pl, &n), pl, ESP_ERR_BAD_LENGTH), "0 bytes: BAD_LENGTH");
+    CHECK(coupling_calls == 4, "a refused request never reaches the provider");
+    coupling_result = ESP_CTRL_WRONG_MODE;
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, good[1], 2, pl, &n), pl, ESP_ERR_UNSUPPORTED_IN_MODE),
+          "WRONG_MODE -> UNSUPPORTED_IN_MODE");
+    coupling_result = ESP_CTRL_NOT_READY;
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, good[1], 2, pl, &n), pl, ESP_ERR_NOT_READY) && n == 1,
+          "relay not confirmed -> NOT_READY");
+    esp_comm_set_control_provider(&ctl_ops_no_get_siggen);
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, good[1], 2, pl, &n), pl, ESP_ERR_UNSUPPORTED),
+          "no set_coupling bound: UNSUPPORTED");
+    esp_comm_set_control_provider(0);
+    CHECK(nak_is(request(ESP_CMD_SET_COUPLING, good[1], 2, pl, &n), pl, ESP_ERR_UNSUPPORTED),
+          "no provider: UNSUPPORTED");
+
+    esp_comm_set_control_provider(&ctl_ops);
+    fake_state.ch[0].coupling = 1; fake_state.ch[1].coupling = 0;
+    CHECK(request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n) == ESP_RSP_SCOPE_STATE && n == 40 && pl[1] == 40,
+          "SCOPE_STATE 40 B");
+    CHECK(pl[36] == 10 && pl[37] == 1 && pl[38] == 1 && pl[39] == 0, "probe, then coupling CH1 AC, CH2 DC");
+    CHECK(pl[23] == 0 && pl[31] == 0, "per-channel reserved bytes stay 0");
+    fake_state.ch[0].coupling = 0; fake_state.ch[1].coupling = 1;
+    request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n);
+    CHECK(pl[38] == 0 && pl[39] == 1, "coupling CH1 DC, CH2 AC");
+    fake_state.ch[0].coupling = 2; fake_state.ch[1].coupling = 0xFF;
+    request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n);
+    CHECK(pl[38] == 0 && pl[39] == 0, "a provider value other than AC is sent as DC");
 }
 
 static void test_host_active_clock(void)
@@ -1443,9 +1505,6 @@ static void sets_reset(void)
     trig_code_now = 128; trig_src_now = 0; level_seen = 0;
     memset(args_seen, 0, sizeof(args_seen));
 }
-
-/* reply = ACK, or NAK with this error */
-static bool nak_is(int rsp, const uint8_t *pl, uint8_t err) { return rsp == ESP_RSP_NAK && pl[0] == err; }
 
 static void test_acq_owner_two_requesters(void)
 {
@@ -1617,7 +1676,7 @@ static void test_scope_state_full_layout(void)
     fake_state.ch[1].enabled = false; fake_state.ch[1].vdiv_idx = 2;
     fake_state.ch[1].vdiv_tier = ESP_TIER_NONE; fake_state.ch[1].uv_per_div = 999;
     fake_state.ch[0].probe = 10; fake_state.ch[1].probe = 1;
-    CHECK(request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n) == ESP_RSP_SCOPE_STATE && n == 38, "SCOPE_STATE 38 B");
+    CHECK(request(ESP_CMD_GET_SCOPE_STATE, 0, 0, pl, &n) == ESP_RSP_SCOPE_STATE && n == 40, "SCOPE_STATE 40 B");
     CHECK(pl[2] == 0 && pl[3] == 1 && pl[4] == 0x12 && pl[5] == 0x10 && pl[6] == ESP_TIER_MEASURED,
           "mode, running, display timebase, code in force, tier");
     CHECK(pl[7] == 1 && pl[8] == 1 && pl[9] == 1, "trigger mode, edge, source");
@@ -1629,6 +1688,7 @@ static void test_scope_state_full_layout(void)
     CHECK(pl[28] == 0 && pl[29] == 2 && pl[30] == ESP_TIER_NONE &&
           pl[32] == 0 && pl[33] == 0 && pl[34] == 0 && pl[35] == 0, "CH2 block: disowned gain zeroed");
     CHECK(pl[36] == 10 && pl[37] == 1, "probe bytes after the channel blocks");
+    CHECK(pl[38] == 0 && pl[39] == 0, "coupling bytes after the probe bytes (DC, DC)");
     CHECK(nak_is(request(ESP_CMD_GET_SCOPE_STATE, &junk, 1, pl, &n), pl, ESP_ERR_BAD_LENGTH), "payload: BAD_LENGTH");
 }
 
@@ -1837,6 +1897,7 @@ int main(void)
     test_set_siggen();
     test_siggen_link_decisions();
     test_scope_state_probe_append();
+    test_set_coupling();
     test_host_active_clock();
     test_acq_owner_two_requesters();
     test_acq_mode_gate_and_write_decision();

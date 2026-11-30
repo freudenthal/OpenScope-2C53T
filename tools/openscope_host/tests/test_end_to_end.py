@@ -1201,8 +1201,8 @@ class TestDescription(unittest.TestCase):
         self.assertEqual((d.trigger.code(0), d.trigger.code(-100), d.trigger.record_offset), (128, 4, -28))
         self.assertEqual(d.skipped, ())
         # stage-190: section 7 through the firmware encoder
-        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 5, "guest-coldtrace", "0a1af35-dirty", 1))
-        self.assertEqual(d.api_level, 5)
+        self.assertEqual(d.identity, proto.Identity(UNIT1_UID, 6, "guest-coldtrace", "0a1af35-dirty", 1))
+        self.assertEqual(d.api_level, 6)
         self.assertEqual(d.identity.usb_serial, "0B41262E6E00")
         self.assertTrue(d.identity.safe_installer)
 
@@ -1218,13 +1218,13 @@ class TestDescription(unittest.TestCase):
         raw = dev.request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
         old = old_proto("a97a9ae1").parse_description(raw).identity
         self.assertEqual((old.uid, old.api_level, old.target, old.git_rev),
-                         (UNIT1_UID, 5, "guest-coldtrace", "0a1af35-dirty"))
+                         (UNIT1_UID, 6, "guest-coldtrace", "0a1af35-dirty"))
 
     def test_identity_texts_cut_and_null_through_the_firmware_encoder(self):
         dev = desc_device()
         dev.link.L.shim_set_desc_identity(UNIT1_UID, b"g" * 40, None)
         i = dev.description(refresh=True).identity
-        self.assertEqual((i.target, i.git_rev, i.api_level, i.flags), ("g" * 31, "", 5, 1))
+        self.assertEqual((i.target, i.git_rev, i.api_level, i.flags), ("g" * 31, "", 6, 1))
 
     def test_stage086_host_skips_section_7(self):
         old = old_proto("0a1af35")
@@ -1240,7 +1240,7 @@ class TestDescription(unittest.TestCase):
             self.assertEqual(rc, 0, argv)
             self.assertIn("unit ID   0374920E 6E008000 07CC9420 (USB serial 0B41262E6E00)", out)
             self.assertIn("build     guest-coldtrace at git 0a1af35-dirty", out)
-            self.assertIn("API level 5", out)
+            self.assertIn("API level 6", out)
             self.assertIn("installer safe for an update over USB", out)
 
     def test_cli_info_on_firmware_without_description(self):
@@ -1290,10 +1290,36 @@ class TestDescription(unittest.TestCase):
         old = old_proto()
         dev = desc_device()
         raw = dev.request(proto.CMD_GET_SCOPE_STATE, expect=(proto.RSP_SCOPE_STATE,)).payload
-        self.assertEqual(len(raw), 38)
+        self.assertEqual(len(raw), 40)                 # stage-351: coupling at 38..39
+        self.assertEqual(raw[38:40], bytes([0, 0]))     # DC, DC
         s = old.parse_scope_state(raw)
         self.assertEqual((s.timebase_code, s.ch[0].uv_per_div, s.trig_code), (0x10, 42950, 0x5A))
         self.assertFalse(hasattr(s, "probe"))
+
+    def test_set_coupling_through_the_firmware_encoder(self):
+        """stage-351: SET_COUPLING (0x2E, raw: the library has no call yet,
+        backlog 490) and the SCOPE_STATE coupling bytes; the library of today
+        still parses the 40-byte reply."""
+        dev = desc_device()
+        state = lambda: dev.request(proto.CMD_GET_SCOPE_STATE, expect=(proto.RSP_SCOPE_STATE,)).payload
+        dev.request(0x2E, bytes([1, 1]))
+        self.assertEqual(state()[38:40], bytes([1, 0]))
+        dev.request(0x2E, bytes([2, 1]))
+        dev.request(0x2E, bytes([1, 0]))
+        self.assertEqual(state()[38:40], bytes([0, 1]))
+        self.assertEqual(dev.scope_state().probe, (10, 1))
+        calls = dev.link.L.shim_ctrl_calls()
+        for payload, err in ((bytes([1, 2]), "BAD_ARG"), (bytes([3, 0]), "BAD_ARG"),
+                             (bytes([1]), "BAD_LENGTH")):
+            with self.assertRaises(Nak) as cm:
+                dev.request(0x2E, payload)
+            self.assertEqual(proto.ERRORS[cm.exception.code], err)
+        self.assertEqual(dev.link.L.shim_ctrl_calls(), calls)     # refused before the provider
+        dev.request(proto.CMD_SET_MODE, bytes([1]))
+        with self.assertRaises(Nak) as cm:
+            dev.request(0x2E, bytes([2, 0]))
+        self.assertEqual(proto.ERRORS[cm.exception.code], "UNSUPPORTED_IN_MODE")
+        self.assertEqual(state()[38:40], bytes([0, 1]))            # nothing changed
 
     def test_cli_describe_table(self):
         rc, out, _ = run_cli(desc_device(), ["describe"])
@@ -1349,7 +1375,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual([f.unit for f in d.meter_functions],
                          ["V", "V", "mA", "A", "mA", "A", "kOhm", "Ohm", "V", "nF", "C"])
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 5)
+        self.assertEqual(d.api_level, 6)
 
     def test_older_hosts_skip_section_5(self):
         raw = meter_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
@@ -1358,7 +1384,7 @@ class TestMeterFunction(unittest.TestCase):
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))
         d270 = old_proto("c78f889").parse_description(raw)       # stage-270 library (has section 7)
         self.assertEqual(d270.skipped, (5,))
-        self.assertEqual(d270.identity.api_level, 5)
+        self.assertEqual(d270.identity.api_level, 6)
 
     def test_set_by_name_or_id_reaches_the_provider(self):
         dev = meter_device()
@@ -1465,14 +1491,14 @@ class TestSiggen(unittest.TestCase):
         self.assertEqual((g.freq_min_mhz, g.freq_max_mhz, g.freq_step_mhz), (1000, 50_000_000, 1000))
         self.assertEqual((g.amp_max_mvpp, g.amp_step_mv, g.duty_min, g.duty_max), (3000, 100, 0, 100))
         self.assertEqual(d.skipped, ())
-        self.assertEqual(d.api_level, 5)
+        self.assertEqual(d.api_level, 6)
 
     def test_older_hosts_skip_section_6(self):
         raw = siggen_device().request(proto.CMD_GET_DESCRIPTION, expect=(proto.RSP_DESCRIPTION,)).payload
         d272 = old_proto("7c6df335").parse_description(raw)      # stage-272 library (has section 5)
         self.assertEqual(d272.skipped, (6,))
         self.assertEqual(len(d272.meter_functions), 11)
-        self.assertEqual(d272.identity.api_level, 5)
+        self.assertEqual(d272.identity.api_level, 6)
         d086 = old_proto("0a1af35").parse_description(raw)       # stage-086 library
         self.assertEqual(d086.skipped, (7, 5, 6))
         self.assertEqual((d086.sample_rate(0x10), d086.probe), (12490, (10, 1)))

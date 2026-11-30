@@ -9763,6 +9763,7 @@ static void remote_scope_channel(uint8_t ch, const channel_state_t *c, esp_scope
     o->vdiv_tier  = (uint8_t)scope_cal_get_tier(ch, c->vdiv_idx);
     o->uv_per_div = remote_uv_per_div(ch, c->vdiv_idx);
     o->probe      = remote_probe_factor(ch);
+    o->coupling   = (c->coupling == COUPLING_AC) ? 1u : 0u;   /* stage-351 */
 }
 
 static void remote_scope_state(esp_scope_state_t *o)
@@ -9975,6 +9976,32 @@ static esp_ctrl_result_t remote_set_probe(uint8_t ch, uint8_t factor)
     return ESP_CTRL_OK;
 }
 
+/* stage-351 SET_COUPLING: the CH1/CH2 key's relay write. fpga_apply_coupling()
+ * is true only when the pin is a GPIO output that reads back at the level
+ * asked for; called from the link task as remote_set_vdiv() calls
+ * fpga_apply_vdiv(). Scope mode only (stage-230: the front end is shared with
+ * the meter). The label changes only after the relay did, with the key's
+ * popup; a set to the coupling in force writes the pin again (the relay is
+ * checked) and shows no popup. No flash write: like every host set, the
+ * settings store saves it at the next key press, MENU or power-off countdown. */
+static esp_ctrl_result_t remote_set_coupling(uint8_t ch, uint8_t coupling)
+{
+    scope_state_t *ss = scope_state_get();
+    channel_state_t *c = (ch == 2u) ? &ss->ch2 : &ss->ch1;
+    const coupling_t want = coupling ? COUPLING_AC : COUPLING_DC;
+    if (!remote_scope_set_allowed())
+        return ESP_CTRL_WRONG_MODE;
+    if (!fpga_apply_coupling((uint8_t)(ch - 1u), (uint8_t)want))
+        return ESP_CTRL_NOT_READY;
+    if (c->coupling != want) {
+        char t[20];
+        c->coupling = want;
+        snprintf(t, sizeof(t), "CH%u %s", (unsigned)ch, coupling_labels[want]);
+        scope_show_popup(t);
+    }
+    return ESP_CTRL_OK;
+}
+
 /* stage-272 SET_METER_MODE: the Function softkey's path (meter_submode, the
  * meter screen's resets, fpga_request_meter_mode() to the poll task). ACK
  * when queued; METER_FRAME submode shows the function in force. Order: an
@@ -10060,6 +10087,7 @@ static const esp_control_ops_t remote_control = {
     .set_meter_function = remote_set_meter_function,
     .get_siggen      = remote_get_siggen,
     .set_siggen      = remote_set_siggen,
+    .set_coupling    = remote_set_coupling,
 };
 
 static void remote_to_shell(const uint8_t *data, uint16_t len, void *ctx)

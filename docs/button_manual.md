@@ -26,8 +26,8 @@ If you're inside a Settings sub-menu, **MENU** goes back to the top-level Settin
 
 | Button | Action |
 |--------|--------|
-| **CH1** | Select CH1 as active channel + cycle coupling (DC -> AC -> GND) |
-| **CH2** | Select CH2 as active channel + cycle coupling (DC -> AC -> GND) |
+| **CH1** | Select CH1 as active channel + switch coupling (DC <-> AC; no GND: no ground path is known) |
+| **CH2** | Select CH2 as active channel + switch coupling (DC <-> AC; no GND: no ground path is known) |
 | **SELECT** | Cycle probe setting (1X -> 10X) for active channel |
 
 ### Vertical / Horizontal

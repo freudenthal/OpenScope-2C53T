@@ -126,8 +126,19 @@ int shim_siggen_lease_poll(uint32_t now_ms)
     return 1;
 }
 int shim_siggen_on(void) { return sg.output_on; }
+/* stage-351: SET_COUPLING (which = 9) as usb_debug.c answers it: scope mode
+ * only, OK puts the coupling in the SCOPE_STATE channel. ctrl_result != 0
+ * overrides the answer. */
+static esp_ctrl_result_t c_coupling(uint8_t ch, uint8_t c)
+{
+    rec(9, ch, c, 0, 0);
+    if (ctrl_result) return (esp_ctrl_result_t)ctrl_result;
+    if (cs.mode != 0) return ESP_CTRL_WRONG_MODE;
+    cs.ch[ch - 1].coupling = c;
+    return ESP_CTRL_OK;
+}
 static const esp_control_ops_t ctrl_ops = { c_get, c_mode, c_tb, c_vdiv, c_trig, c_run, c_desc, c_probe,
-                                            c_meter_fn, c_get_siggen, c_set_siggen };
+                                            c_meter_fn, c_get_siggen, c_set_siggen, c_coupling };
 /* section 6 as usb_debug.c fills it (signal_gen.h limits, siggen_wave.c
  * names); n = 0 removes the section. */
 void shim_set_desc_siggen(int n, int output_path)

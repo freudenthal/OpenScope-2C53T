@@ -231,6 +231,7 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | `0x2B` | `SET_PROBE` | `u8 channel`, `u8 factor` | channel 1\|2, factor 1\|10; `BAD_ARG` otherwise (§9.1) |
 | `0x2C` | `GET_SIGGEN` | — | the generator (`SIGGEN_STATE`, §9.4) |
 | `0x2D` | `SET_SIGGEN` | `u8 waveform`, `u32 freq_mHz`, `u16 amplitude_mVpp`, `u8 duty_pct`, `u8 output_on` | `SIGGEN_STATE` with the values in force (rounded, clamped); `BAD_ARG` for an unknown waveform or `output_on` > 1, `UNSUPPORTED_IN_MODE` outside generator mode (§9.4) |
+| `0x2E` | `SET_COUPLING` | `u8 channel`, `u8 coupling` | channel 1\|2, coupling 0 DC \| 1 AC (stage-351). `BAD_ARG` otherwise, GND (2) too; `UNSUPPORTED_IN_MODE` outside scope mode; `NOT_READY` when the relay pin did not read back (nothing changed). SCOPE_STATE bytes 38..39 show the coupling in force |
 
 #### Device → host
 
@@ -626,6 +627,22 @@ stage-085 parser against the new encoder). `uv_per_div` keeps its meaning (the p
 included), and from this stage it is exactly `uv_per_div_bnc × probe` of the description; the
 waveform header uses the same number.
 
+**`SET_COUPLING` (`0x2E`, stage-351): `u8 channel` (1|2), `u8 coupling` (0 DC, 1 AC).** The
+same relay write as the CH1/CH2 keys (`fpga_apply_coupling()`: PD12 = CH1, PD13 = CH2, HIGH =
+DC). ACK only when the pin reads back at the level asked for; the label and the key's popup
+change after the relay did. GND (2) is `BAD_ARG`, as on the keys: no ground path is known on
+this board. Scope mode only (`UNSUPPORTED_IN_MODE` otherwise, as `SET_VDIV`: the front end is
+shared with the meter). No flash write: like the other host sets, the settings store saves it
+at the next key press, MENU, or power-off countdown. A coupling write opens a record window
+like a range write (`acq_cfg` I-110), so the first record after it is a new one.
+
+**`SCOPE_STATE` coupling append (stage-351).** Bytes 38..39 are `u8 coupling[2]` (CH1, CH2:
+0 DC, 1 AC, the relay in force), and the length byte is 40. The version stays 1. A host from
+before the append ignores the two bytes (`test_end_to_end.py` runs the stage-085 parser
+against the new encoder); a 38-byte reply has no coupling and means "unknown", not DC. The
+per-channel reserved bytes (23, 31) are not used: older firmware sends 0 there, which would
+read as DC.
+
 **Remote badge.** The status bar shows "PC" while the last valid frame came in less than 3 s
 ago (`esp_comm_host_active()`, `ESP_HOST_ACTIVE_MS`). Shell text and corrupt frames do not
 count. The display loop repaints the badge when that state changes; the 1 s status-bar tick
@@ -667,6 +684,8 @@ calculated from it.
 * Level 4 = stage-315: `GET_WAVEFORM` `newer_than` and NAK `NO_NEW_DATA` (§3.4).
 * Level 5 = stage-320: section 7 `flags` (bit 0 safe CDC installer: the update wizard offers
   the update over USB with no key presses, `openscope update --path auto`).
+* Level 6 = stage-351: `SET_COUPLING` (`0x2E`) and the SCOPE_STATE coupling bytes 38..39
+  (the library, CLI and GUI coupling control, backlog 490).
 * Raise the level by 1 in the change that adds a command, a section or a field that the GUI
   uses. Never lower it. A fix that does not change the link does not raise it.
 * The GUI states the lowest level that it needs. Below that level it asks for a firmware

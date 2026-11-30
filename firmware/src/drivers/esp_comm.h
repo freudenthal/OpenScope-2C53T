@@ -53,6 +53,7 @@
 #define ESP_CMD_SET_PROBE       0x2B    /* stage-086: u8 channel 1|2, u8 factor 1|10 */
 #define ESP_CMD_GET_SIGGEN      0x2C    /* stage-282: -> SIGGEN_STATE */
 #define ESP_CMD_SET_SIGGEN      0x2D    /* stage-282: 9 B (layout below) -> SIGGEN_STATE */
+#define ESP_CMD_SET_COUPLING    0x2E    /* stage-351: u8 channel 1|2, u8 coupling 0 DC | 1 AC */
 
 /* Responses: GD32 → ESP32 */
 #define ESP_RSP_ACK             0x81    /* Command accepted */
@@ -309,6 +310,8 @@ typedef uint32_t (*esp_wave_id_fn)(void);
  *   SET_PROBE     u8 channel (1|2), u8 factor (1|10)              (stage-086)
  *   SET_METER_MODE u8 function 0..ESP_METER_FUNCTIONS-1 (meter_modes[] order,
  *                 description section 5)                          (stage-272)
+ *   SET_COUPLING  u8 channel (1|2), u8 coupling (0 DC, 1 AC; no GND: no
+ *                 ground path is known on this board)             (stage-351)
  * Replies: ACK once the setting is in force. NAK BAD_LENGTH / BAD_ARG for a
  * malformed request (provider not called), NOT_READY when the provider could
  * not apply it (nothing changed), UNSUPPORTED_IN_MODE when the provider needs
@@ -345,10 +348,14 @@ typedef uint32_t (*esp_wave_id_fn)(void);
  *   [36]     u8   CH1 probe factor, 1 or 10 (stage-086 append; still v1: a
  *   [37]     u8   CH2 probe factor   host reads [1] and ignores bytes it does
  *                                    not know; a 36-byte reply has no probe)
+ *   [38]     u8   CH1 coupling, 0 DC or 1 AC, the relay in force (stage-351
+ *   [39]     u8   CH2 coupling   append, still v1; a 38-byte reply has none.
+ *                                The per-channel reserved bytes stay 0: old
+ *                                firmware sends 0 there, which would read DC)
  *   uv_per_div keeps its meaning (probe included), so an old host sees no change.
  */
 #define ESP_SCOPE_STATE_VERSION 1
-#define ESP_SCOPE_STATE_LEN     38
+#define ESP_SCOPE_STATE_LEN     40
 #define ESP_TIMEBASE_CODES      21      /* SCOPE_TIMEBASE_CODE_COUNT (usb_debug.c asserts) */
 #define ESP_VDIV_RANGES         10      /* VDIV_COUNT (usb_debug.c asserts) */
 #define ESP_TRIG_LEVEL_MAX      100
@@ -413,6 +420,7 @@ typedef struct {
     uint8_t     vdiv_tier;      /* ESP_TIER_* of uv_per_div */
     uint32_t    uv_per_div;
     uint8_t     probe;          /* factor 1 or 10 (anything else is sent as 1) */
+    uint8_t     coupling;       /* stage-351: 0 DC, 1 AC (anything else is sent as 0) */
 } esp_scope_channel_t;
 
 typedef struct {
@@ -519,8 +527,10 @@ typedef struct {
  *   4  stage-315: GET_WAVEFORM newer_than, NAK NO_NEW_DATA (the GUI scope
  *      poll; a host also finds it by the BAD_LENGTH fallback)
  *   5  stage-320: section 7 flags byte, bit 0 safe CDC installer (the GUI
- *      update wizard offers the update over USB with no key presses) */
-#define ESP_API_LEVEL           5
+ *      update wizard offers the update over USB with no key presses)
+ *   6  stage-351: SET_COUPLING, SCOPE_STATE coupling bytes 38..39 (the GUI
+ *      and the library coupling control, backlog 490) */
+#define ESP_API_LEVEL           6
 
 typedef struct {
     uint16_t samples_per_div;
@@ -586,6 +596,8 @@ typedef struct {
      * reply, so both must be bound for SET_SIGGEN. */
     void              (*get_siggen)(esp_siggen_state_t *out);
     esp_ctrl_result_t (*set_siggen)(const esp_siggen_set_t *req);
+    /* stage-351. Appended: channel 1|2 and coupling 0 DC | 1 AC already checked. */
+    esp_ctrl_result_t (*set_coupling)(uint8_t channel, uint8_t coupling);
 } esp_control_ops_t;
 /* Inject a button press (id 1..15 = button_id_t). Return false if it could
  * not be queued, so the host gets NAK instead of a false ACK. */

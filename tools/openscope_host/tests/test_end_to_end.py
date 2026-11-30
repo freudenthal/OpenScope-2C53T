@@ -11,6 +11,7 @@ including the acceptance criteria of remote_protocol.md §6.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import io
 import os
 import shutil
@@ -1297,17 +1298,18 @@ class TestDescription(unittest.TestCase):
         self.assertFalse(hasattr(s, "probe"))
 
     def test_set_coupling_through_the_firmware_encoder(self):
-        """stage-351: SET_COUPLING (0x2E, raw: the library has no call yet,
-        backlog 490) and the SCOPE_STATE coupling bytes; the library of today
-        still parses the 40-byte reply."""
+        """stage-351: SET_COUPLING (0x2E) and the SCOPE_STATE coupling bytes;
+        stage-352: through Device.set_coupling() and scope_state().coupling."""
         dev = desc_device()
         state = lambda: dev.request(proto.CMD_GET_SCOPE_STATE, expect=(proto.RSP_SCOPE_STATE,)).payload
-        dev.request(0x2E, bytes([1, 1]))
+        self.assertEqual(dev.scope_state().coupling, (0, 0))
+        dev.set_coupling(1, "ac")
         self.assertEqual(state()[38:40], bytes([1, 0]))
-        dev.request(0x2E, bytes([2, 1]))
-        dev.request(0x2E, bytes([1, 0]))
+        dev.set_coupling(2, 1)
+        dev.set_coupling(1, "DC")
         self.assertEqual(state()[38:40], bytes([0, 1]))
-        self.assertEqual(dev.scope_state().probe, (10, 1))
+        s = dev.scope_state()
+        self.assertEqual((s.probe, s.coupling, s.coupling_name(2)), ((10, 1), (0, 1), "AC"))
         calls = dev.link.L.shim_ctrl_calls()
         for payload, err in ((bytes([1, 2]), "BAD_ARG"), (bytes([3, 0]), "BAD_ARG"),
                              (bytes([1]), "BAD_LENGTH")):
@@ -1317,9 +1319,43 @@ class TestDescription(unittest.TestCase):
         self.assertEqual(dev.link.L.shim_ctrl_calls(), calls)     # refused before the provider
         dev.request(proto.CMD_SET_MODE, bytes([1]))
         with self.assertRaises(Nak) as cm:
-            dev.request(0x2E, bytes([2, 0]))
+            dev.set_coupling(2, 0)
         self.assertEqual(proto.ERRORS[cm.exception.code], "UNSUPPORTED_IN_MODE")
         self.assertEqual(state()[38:40], bytes([0, 1]))            # nothing changed
+
+    def test_cli_set_coupling_and_state_prints_it(self):
+        """stage-352: `set coupling`, `state` shows DC/AC; a bad value sends nothing."""
+        dev = desc_device()
+        rc, out, _ = run_cli(dev, ["state"])
+        self.assertIn("probe x10, DC", out)
+        rc, out, _ = run_cli(dev, ["set", "coupling", "1", "ac"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.splitlines()[2].endswith("probe x10, AC"), out)
+        rc, out, _ = run_cli(dev, ["set", "coupling", "2", "1"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.splitlines()[3].endswith(", AC"), out)
+        calls = dev.link.L.shim_ctrl_calls()
+        for argv in (["set", "coupling", "1", "gnd"], ["set", "coupling", "1", "2"],
+                     ["set", "coupling", "3", "dc"], ["set", "coupling", "1"]):
+            rc, _, err = run_cli(dev, argv)
+            self.assertEqual(rc, cli.EXIT_USAGE, argv)
+        self.assertEqual(dev.link.L.shim_ctrl_calls(), calls)     # nothing sent
+        dev.request(proto.CMD_SET_MODE, bytes([1]))
+        rc, _, err = run_cli(dev, ["set", "coupling", "1", "dc"])
+        self.assertEqual(rc, cli.EXIT_DEVICE_ERROR)
+        self.assertIn("not in scope mode", err)
+
+    def test_cli_coupling_on_firmware_without_it(self):
+        """Firmware before API level 6: UNKNOWN_CMD in words; a 38 B state says 'not reported'."""
+        dev = desc_device()
+        with mock.patch.object(dev, "set_coupling", side_effect=Nak(proto.CMD_SET_COUPLING, 0x01)):
+            rc, _, err = run_cli(dev, ["set", "coupling", "1", "ac"])
+        self.assertEqual(rc, cli.EXIT_DEVICE_ERROR)
+        self.assertIn("needs API level 6", err)
+        s = dev.scope_state()
+        with mock.patch.object(dev, "scope_state", return_value=dataclasses.replace(s, coupling=None)):
+            rc, out, _ = run_cli(dev, ["state"])
+        self.assertIn("coupling not reported (firmware before API level 6)", out)
 
     def test_cli_describe_table(self):
         rc, out, _ = run_cli(desc_device(), ["describe"])

@@ -519,6 +519,37 @@ class TestDescription(unittest.TestCase):
         self.assertEqual(s.probe, (10, 1))
         self.assertEqual(s.ch[0].uv_per_div, 42950)     # uv_per_div keeps its meaning
 
+    def test_coupling_payload(self):
+        """stage-352: SET_COUPLING 0x2E, u8 channel, u8 0 DC | 1 AC; GND is not offered."""
+        self.assertEqual(proto.CMD_SET_COUPLING, 0x2E)
+        self.assertEqual(proto.payload_set_coupling(1, 1), b"\x01\x01")
+        self.assertEqual(proto.payload_set_coupling(2, "dc"), b"\x02\x00")
+        self.assertEqual(proto.payload_set_coupling(1, " AC "), b"\x01\x01")
+        for args in ((0, 0), (3, 1), (True, 0), (1, 2), (1, 3), (1, -1), (1, True), (1, "gnd"), (1, "x")):
+            with self.assertRaises(ValueError, msg=args):
+                proto.payload_set_coupling(*args)
+        with self.assertRaises(ValueError) as cm:
+            proto.coupling_id("GND")
+        self.assertIn("no ground path", str(cm.exception))
+
+    def test_scope_state_coupling_append(self):
+        """stage-351 append: coupling at 38..39; 36 and 38 B replies give None."""
+        old = scope_state_payload()                     # 36 B: no probe, no coupling
+        s = proto.parse_scope_state(old)
+        self.assertEqual((s.probe, s.coupling, s.coupling_name(1)), (None, None, None))
+        b38 = bytearray(old) + b"\x0a\x01"
+        b38[1] = len(b38)
+        s = proto.parse_scope_state(bytes(b38))
+        self.assertEqual((s.probe, s.coupling), ((10, 1), None))
+        b40 = b38 + b"\x00\x01"
+        b40[1] = len(b40)
+        s = proto.parse_scope_state(bytes(b40))
+        self.assertEqual((s.probe, s.coupling), ((10, 1), (0, 1)))
+        self.assertEqual((s.coupling_name(1), s.coupling_name(2), s.coupling_name(3)), ("DC", "AC", None))
+        b41 = b40 + b"\x07"                             # a later append is skipped
+        b41[1] = len(b41)
+        self.assertEqual(proto.parse_scope_state(bytes(b41)).coupling, (0, 1))
+
 
 METER_11 = tuple(proto.MeterFunction(i, i in (0, 1, 6, 7, 8), n, u) for i, (n, u) in enumerate((
     ("DC Voltage", "V"), ("AC Voltage", "V"), ("DC mA", "mA"), ("DC Current", "A"), ("AC mA", "mA"),

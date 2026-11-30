@@ -43,6 +43,7 @@ CMD_GET_DESCRIPTION = 0x2A     # stage-086
 CMD_SET_PROBE = 0x2B
 CMD_GET_SIGGEN = 0x2C          # stage-282: -> SIGGEN_STATE
 CMD_SET_SIGGEN = 0x2D          # stage-282: 9 B -> SIGGEN_STATE (values in force)
+CMD_SET_COUPLING = 0x2E        # stage-351 (API level 6): u8 channel 1|2, u8 0 DC | 1 AC
 
 # Device -> host
 RSP_ACK = 0x81
@@ -549,6 +550,7 @@ SCOPE_STATE_FIXED = struct.Struct("<BBBBBBBBBBhIBBH")   # 20 bytes up to counts_
 SCOPE_CHANNEL = struct.Struct("<BBBBI")                 # 8 bytes per channel
 SCOPE_STATE_LEN = SCOPE_STATE_FIXED.size + 2 * SCOPE_CHANNEL.size     # 36
 SCOPE_STATE_PROBE_OFS = SCOPE_STATE_LEN    # stage-086 append: u8 probe[2] at 36..37
+SCOPE_STATE_COUPLING_OFS = SCOPE_STATE_PROBE_OFS + 2   # stage-351 append: u8 coupling[2] at 38..39
 PROBE_FACTORS = (1, 10)
 
 
@@ -606,6 +608,32 @@ def payload_set_probe(channel: int, factor: int) -> bytes:
     return bytes([channel, factor])
 
 
+# Stage-352: the coupling relay (SET_COUPLING, API level 6). GND is not offered:
+# the unit has no known ground path (the firmware answers BAD_ARG).
+COUPLINGS = {0: "DC", 1: "AC"}
+
+
+def coupling_id(coupling) -> int:
+    """0|1, or "dc"/"ac" (case ignored)."""
+    if isinstance(coupling, str):
+        word = coupling.strip().upper()
+        for k, v in COUPLINGS.items():
+            if v == word:
+                return k
+        if word == "GND":
+            raise ValueError("coupling GND: not supported (no ground path known); dc or ac")
+        raise ValueError(f"coupling {coupling!r}: dc or ac")
+    if isinstance(coupling, bool) or coupling not in COUPLINGS:
+        raise ValueError(f"coupling {coupling!r}: 0 (DC) or 1 (AC)")
+    return coupling
+
+
+def payload_set_coupling(channel: int, coupling) -> bytes:
+    if channel not in (1, 2) or isinstance(channel, bool):
+        raise ValueError(f"channel {channel!r}: 1 or 2")
+    return bytes([channel, coupling_id(coupling)])
+
+
 METER_FUNCTIONS_MAX = 11            # ESP_METER_FUNCTIONS: ids 0..10 on the wire
 
 
@@ -646,6 +674,14 @@ class ScopeState:
     counts_per_div: int
     ch: tuple                       # (ScopeChannel CH1, ScopeChannel CH2)
     probe: Optional[tuple] = None   # (CH1, CH2) factor 1|10; None = firmware before stage-086
+    coupling: Optional[tuple] = None    # (CH1, CH2) 0 DC | 1 AC; None = before API level 6 (stage-351)
+
+    def coupling_name(self, channel: int) -> Optional[str]:
+        """"DC" or "AC" of channel 1|2; None when the firmware does not report it."""
+        if not self.coupling or not 1 <= channel <= len(self.coupling):
+            return None
+        c = self.coupling[channel - 1]
+        return COUPLINGS.get(c, f"?{c}")
 
     @property
     def mode_name(self) -> str:
@@ -690,8 +726,11 @@ def parse_scope_state(payload: bytes) -> ScopeState:
     probe = None
     if length >= SCOPE_STATE_PROBE_OFS + 2:     # appended fields: read only what is there
         probe = (payload[SCOPE_STATE_PROBE_OFS], payload[SCOPE_STATE_PROBE_OFS + 1])
+    coupling = None
+    if length >= SCOPE_STATE_COUPLING_OFS + 2:
+        coupling = (payload[SCOPE_STATE_COUPLING_OFS], payload[SCOPE_STATE_COUPLING_OFS + 1])
     return ScopeState(ver, mode, bool(running), tb_idx, tb_code, tb_tier, tmode, tedge, tsrc,
-                      tlevel, rate, tcode, cpd, tuple(chans), probe)
+                      tlevel, rate, tcode, cpd, tuple(chans), probe, coupling)
 
 
 # ── Signal generator (stage-282): GET_SIGGEN / SET_SIGGEN -> 0x95 ─────────
@@ -1282,6 +1321,12 @@ NAK_HINTS_BY_CMD = {
     (CMD_SET_METER_MODE, "BAD_ARG"):
         "this function is not usable on this firmware (not bench-checked; `openscope describe` "
         "lists the usable ones; the unit's Function key still reaches it); nothing changed",
+    (CMD_SET_COUPLING, "UNKNOWN_CMD"):
+        "this firmware has no coupling control (needs API level 6; update the firmware)",
+    (CMD_SET_COUPLING, "UNSUPPORTED_IN_MODE"):
+        "the unit is not in scope mode (`openscope set mode scope` first); nothing changed",
+    (CMD_SET_COUPLING, "NOT_READY"):
+        "the relay did not read back as set; nothing changed; try again",
 }
 
 

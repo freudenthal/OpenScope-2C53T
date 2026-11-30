@@ -68,6 +68,7 @@ IDEMPOTENT = frozenset({proto.CMD_PING, proto.CMD_STATUS, proto.CMD_GET_METER,
                         proto.CMD_SET_TRIGGER, proto.CMD_RUN_STOP,
                         proto.CMD_GET_DESCRIPTION, proto.CMD_SET_PROBE,
                         proto.CMD_SET_METER_MODE,    # the function in force again: no change
+                        proto.CMD_SET_COUPLING,      # stage-352: absolute 0|1 per channel
                         proto.CMD_GET_SIGGEN})
 # SET_SIGGEN is absolute too, but it is NOT re-sent after a lost port: the
 # library never turns the generator output on by itself after a reconnect
@@ -414,6 +415,14 @@ class Device:
         payload = proto.payload_set_probe(channel, factor)
         self._description = None    # its probe section is now stale
         self._request_slow(proto.CMD_SET_PROBE, payload, self.SET_TIMEOUT_S)
+
+    def set_coupling(self, channel: int, coupling) -> None:
+        """DC or AC (0|1, or "dc"/"ac") on channel 1|2: the relay the unit's
+        CH1/CH2 keys toggle (stage-351, API level 6). Scope mode only; read
+        scope_state().coupling for the value in force. Older firmware answers
+        NAK UNKNOWN_CMD."""
+        payload = proto.payload_set_coupling(channel, coupling)
+        self._request_slow(proto.CMD_SET_COUPLING, payload, self.SET_TIMEOUT_S)
 
     # ── meter function (stage-272) ────────────────────────────────
     def meter_function(self, id_or_name) -> proto.MeterFunction:

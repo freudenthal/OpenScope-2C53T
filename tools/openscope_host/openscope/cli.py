@@ -290,7 +290,9 @@ def _state_lines(s: proto.ScopeState) -> List[str]:
         gain = (f"{c.uv_per_div / 1000:g} mV/div ({c.tier_name}, bench unit #1)" if c.uv_per_div
                 else "no volts meaning on this range")
         probe = f"probe x{s.probe[i]}" if s.probe else "probe not reported (old firmware)"
-        lines.append(f"CH{i + 1}       {'on ' if c.enabled else 'off'}, range {c.vdiv_idx}, {gain}, {probe}")
+        coup = s.coupling_name(i + 1) or "coupling not reported (firmware before API level 6)"
+        lines.append(f"CH{i + 1}       {'on ' if c.enabled else 'off'}, range {c.vdiv_idx}, {gain}, {probe}, "
+                     f"{coup}")
     lines.append(f"trigger   {s.trig_mode_name}, {s.trig_edge_name}, {s.trig_source_name}, "
                  f"level {s.trig_level:+d} (reg 0x08 = 0x{s.trig_code:02X})")
     lines.append(f"grid      {s.counts_per_div} ADC counts/div")
@@ -364,7 +366,7 @@ def _describe(dev: Device, _a) -> int:
 SET_USAGE = ("set timebase <code 0x00-0x14> | set vdiv <1|2> <0-9> | "
              "set trigger <auto|normal|single> [rising|falling] [ch1|ch2] [level -100..100] | "
              "set run | set stop | set mode <scope|meter|siggen|settings> | set probe <1|2> <1|10> | "
-             "set meter <function name or id, e.g. dc-voltage, resistance>")
+             "set coupling <1|2> <dc|ac> | set meter <function name or id, e.g. dc-voltage, resistance>")
 
 
 def _int(text: str) -> int:
@@ -387,6 +389,10 @@ def _set(dev: Device, a) -> int:
             ch, factor = _int(v[0]), _int(v[1])
             proto.payload_set_probe(ch, factor)
             action = lambda: dev.set_probe(ch, factor)  # noqa: E731
+        elif what == "coupling" and len(v) == 2:
+            ch, coup = _int(v[0]), proto.coupling_id(v[1] if not v[1].isdigit() else int(v[1]))
+            proto.payload_set_coupling(ch, coup)
+            action = lambda: dev.set_coupling(ch, coup)  # noqa: E731
         elif what == "meter" and v:
             # Names come from the firmware (description section 5): checked
             # before SET_METER_MODE is sent. Several words: "dc voltage".
@@ -783,7 +789,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--channels", default="1", help="1, 2 or 1,2 (default 1)")
     p.add_argument("--interval", type=float, default=0.05, help="poll period, s")
     p.add_argument("--out", metavar="FILE", help="save to .csv (always) or .npz (needs numpy)")
-    sub.add_parser("state", help="scope settings: mode, timebase, volts/div, probe, trigger, run/stop")
+    sub.add_parser("state", help="scope settings: mode, timebase, volts/div, probe, DC/AC, trigger, run/stop")
     p = sub.add_parser("siggen", help="signal generator: print it, or `siggen set ...` "
                                       "(needs generator mode)", usage=f"openscope {SIGGEN_USAGE}")
     p.add_argument("action", nargs="?", choices=["set"])
@@ -803,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("set", help="change a scope setting (prints the state in force after it) "
                                    "or the meter function", description=SET_USAGE)
     p.add_argument("what", choices=["timebase", "vdiv", "trigger", "run", "stop", "mode", "probe",
-                                    "meter"])
+                                    "coupling", "meter"])
     p.add_argument("values", nargs="*", metavar="VALUE")
     p = sub.add_parser("shell", help="run one ASCII debug-shell command")
     p.add_argument("line", nargs="+")

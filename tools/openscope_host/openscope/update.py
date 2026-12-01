@@ -106,7 +106,8 @@ STOCK_ENTER_TEXT = ("Put the unit in upgrade mode: keep USB connected, hold MENU
                     + NO_KEYS_TEXT)
 RESTART_TEXT = ("The backup is done; you can use the keys again. Now restart the unit one time: "
                 "press the pinhole reset (or turn the unit off with Power and on again). The tool "
-                "waits for the port to go and to come back.")
+                "waits for the port to go and to come back. If the upgrade screen shows, press "
+                "the pinhole reset again.")
 STOCK_CONFIRM_TEXT = ("Look at the unit: the stock FNIRSI screen must show, and Settings > About "
                       "must show the stock version (1.2.0). The stock firmware has no USB port that "
                       "the tool can check.")

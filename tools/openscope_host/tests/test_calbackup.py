@@ -81,6 +81,11 @@ class FakeUnit:
         self.bad_dumps = 0              # this many `flash dump` replies have one changed byte
         self.short_dumps = 0            # this many replies stop early
         self.lose_port_at = None        # `flash dump` at this address: the port is lost for good
+        self.late_replies = 0           # this many cal-page `mem read` replies come late_s late (G-520)
+        self.lost_replies = 0           # this many cal-page `mem read` lines get no reply at all
+        self.late_s = 5.0
+        self.clock = None               # the test's FakeClock (needed for late replies)
+        self.pending = []               # (due time, bytes) of late replies
         self.lost = False
         self.reopens = 0
         self.closed = False
@@ -173,13 +178,29 @@ class FakeUnit:
                 reply = self._reply(line) if line else b""
                 if reply is None:
                     continue
+                if self._cal_read(line):
+                    if self.lost_replies:
+                        self.lost_replies -= 1
+                        continue
+                    if self.late_replies:
+                        self.late_replies -= 1
+                        self.pending.append((self.clock.t + self.late_s,
+                                             line.encode() + b"\r\n" + reply + b"> "))
+                        continue
                 self.rx += line.encode() + b"\r\n" + reply + b"> "
             else:
                 self.linebuf.append(b)
 
+    @staticmethod
+    def _cal_read(line):
+        p = line.split()
+        return p[:2] == ["mem", "read"] and int(p[2], 16) != cb.UID_ADDR
+
     def read(self, n=4096):
         if self.lost:
             raise OSError(22, "A device which does not exist was specified")
+        while self.pending and self.clock.t >= self.pending[0][0]:
+            self.rx += self.pending.pop(0)[1]
         out = bytes(self.rx[:n])
         del self.rx[:n]
         return out
@@ -389,6 +410,32 @@ class TestBackup(Base):
         dev = self.device(unit)
         self.assertEqual(cb.read_cal_page(dev), good)
         self.assertEqual(len([x for x in unit.lines if x.startswith("mem read")]), 64)
+
+    def test_a_late_reply_is_read_with_no_page_restart(self):
+        """G-520 (stage-337): a reply 5 s late is within the 10 s shell timeout."""
+        unit = FakeUnit()
+        unit.clock, unit.late_replies = self.clock, 1
+        dev = self.device(unit)
+        out = cb.make_backup(dev, root=self.tmp, now=WHEN)
+        self.assertEqual((out / cb.CAL_FILE).read_bytes(), bytes(unit.page))
+        self.assertEqual(unit.late_replies, 0, "the late reply was not used")
+        reads = [x for x in unit.lines if unit._cal_read(x)]
+        self.assertEqual(len(reads), 2 * cb.CAL_LEN // (4 * cb.MEM_WORDS))   # 32: no restart
+        self.assertEqual(len(reads), len(set(reads)) * 2)
+        self.assert_read_only(unit)
+
+    def test_a_reply_that_never_comes_is_sent_two_times_then_fails(self):
+        unit = FakeUnit()
+        unit.lost_replies = 4           # chunk 0: two sends, page restart, two sends
+        dev = self.device(unit)
+        with self.assertRaises(cb.BackupError) as cm:
+            cb.make_backup(dev, root=self.tmp, now=WHEN)
+        self.assertIn("cal page read failed two times", str(cm.exception))
+        first = "mem read 0x%08X %d" % (cb.CAL_ADDR, cb.MEM_WORDS)
+        reads = [x for x in unit.lines if unit._cal_read(x)]
+        self.assertEqual(reads, [first] * 4)
+        self.assertEqual(list(self.tmp.iterdir()), [], "a failed backup saved something")
+        self.assert_read_only(unit)
 
     def serial_device(self, unit, reopen_wait):
         from openscope.link import SerialLink

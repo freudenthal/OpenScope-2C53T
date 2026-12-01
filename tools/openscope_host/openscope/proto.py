@@ -1325,6 +1325,14 @@ NAK_HINTS_BY_CMD = {
         "this firmware has no coupling control (needs API level 6; update the firmware)",
     (CMD_SET_COUPLING, "UNSUPPORTED_IN_MODE"):
         "the unit is not in scope mode (`openscope set mode scope` first); nothing changed",
+    # stage-337: the firmware's remote_set_timebase/vdiv/trigger() answer WRONG_MODE
+    # outside scope mode; the generic hint speaks of capture buffers.
+    (CMD_SET_TIMEBASE, "UNSUPPORTED_IN_MODE"):
+        "scope settings need scope mode (`openscope set mode scope` first); nothing changed",
+    (CMD_SET_VDIV, "UNSUPPORTED_IN_MODE"):
+        "scope settings need scope mode (`openscope set mode scope` first); nothing changed",
+    (CMD_SET_TRIGGER, "UNSUPPORTED_IN_MODE"):
+        "scope settings need scope mode (`openscope set mode scope` first); nothing changed",
     (CMD_SET_COUPLING, "NOT_READY"):
         "the relay did not read back as set; nothing changed; try again",
 }

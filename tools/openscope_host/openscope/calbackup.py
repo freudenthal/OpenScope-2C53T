@@ -59,6 +59,7 @@ CAL_AREA = (0x030, 0x12F)           # firmware cal_dump.c labels this "CALIBRATI
 UID_ADDR = 0x1FFFF7E8               # MCU 96-bit unique ID, three words
 MEM_WORDS = 64                      # the firmware gives at most 64 words per `mem read`
 FLASH_CHUNK = 4096                  # ... and at most 4096 B per `flash dump`
+SHELL_TIMEOUT_S = 10.0              # G-520: 2 of ~31 backups had a reply 3 s or more late (stage-337)
 W25Q_SIZE = 0x1000000
 W25Q_START, W25Q_LEN = 0xD00000, 0x300000   # the regions OpenScope writes, to the end
 
@@ -125,7 +126,16 @@ def guard(line: str) -> str:
 
 
 def _shell(dev: Device, line: str) -> str:
-    return dev.shell(guard(line))
+    """One guarded read-only line, SHELL_TIMEOUT_S per try. A reply that does not
+    come (G-520: late on the host side or in USB, cause unknown) costs one more
+    try: drain what came late, send the same line once more. Only read-only lines
+    pass guard(), so a second send cannot act twice. A second Timeout raises."""
+    line = guard(line)
+    try:
+        return dev.shell(line, timeout=SHELL_TIMEOUT_S)
+    except Timeout:
+        dev.link.drain(quiet=0.3, max_wait=2.0)
+    return dev.shell(line, timeout=SHELL_TIMEOUT_S)
 
 
 def _stop(cancel: Optional[Callable[[], bool]]) -> None:

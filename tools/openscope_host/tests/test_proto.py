@@ -719,5 +719,29 @@ class TestSiggen(unittest.TestCase):
         self.assertEqual(proto.format_hz(0.5), "0.5 Hz")
 
 
+class TestScopeSettingHints(unittest.TestCase):
+    """stage-337: SET_TIMEBASE/VDIV/TRIGGER outside scope mode get NAK
+    UNSUPPORTED_IN_MODE (usb_debug.c remote_set_*() -> ESP_CTRL_WRONG_MODE)."""
+
+    CMDS = (proto.CMD_SET_TIMEBASE, proto.CMD_SET_VDIV, proto.CMD_SET_TRIGGER)
+
+    def test_each_setting_has_the_scope_mode_hint(self):
+        for cmd in self.CMDS:
+            with self.subTest(cmd=hex(cmd)):
+                hint = proto.NAK_HINTS_BY_CMD.get((cmd, "UNSUPPORTED_IN_MODE"))
+                self.assertIsNotNone(hint)
+                self.assertIn("scope mode", hint)
+                self.assertIn("openscope set mode scope", hint)
+                self.assertNotIn("capture buffers", hint)
+
+    def test_cli_nak_explained_uses_it(self):
+        from openscope import cli
+        from openscope.device import Nak
+        code = next(k for k, v in proto.ERRORS.items() if v == "UNSUPPORTED_IN_MODE")
+        text = cli.nak_explained(Nak(proto.CMD_SET_TIMEBASE, code))
+        self.assertIn("UNSUPPORTED_IN_MODE", text)
+        self.assertIn("scope settings need scope mode", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

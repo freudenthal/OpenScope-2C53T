@@ -62,8 +62,8 @@ described here should start as a proper version of that file, not a rewrite from
 
 This is the important find. A binary packet protocol was designed for the (unbuilt) ESP32
 co-processor, and **the framing layer is implemented and compiled into every build**
-(`firmware/Makefile:47`). The command handlers are mostly `TODO` stubs, but the parser, the
-encoder and the checksum are real code:
+(`firmware/Makefile:47`). When this spec was written the command handlers were mostly stubs;
+they are now implemented (§3.4), and the parser, the encoder and the checksum are real code:
 
 ```
 [0xAA] [cmd] [len_hi] [len_lo] [payload …] [checksum]
@@ -215,8 +215,8 @@ Existing codes are kept as-is. New codes for remote view/control start at `0x20`
 | Code | Name | Payload | Notes |
 |---|---|---|---|
 | `0x01` | `PING` | — | exists; replies `DATA` with the version string |
-| `0x08` | `STATUS` | — | exists; **handler currently returns hardcoded mode 0 and battery 100** (`esp_comm.c:201-202`) — fixing that is the first task, see §6 |
-| `0x0A` | `BUTTON` | `u8 button_id` | exists; **handler is a TODO stub** (`esp_comm.c:222`) — needs to `xQueueSend` to the input queue |
+| `0x08` | `STATUS` | — | implemented (`handle_status()`): protocol version, mode, battery %, flags, battery mV, uptime, USB stall and heal counts and the firmware version (layout in `esp_comm.h`, `ESP_STATUS_FIXED_LEN`) |
+| `0x0A` | `BUTTON` | `u8 button_id` | implemented (`handle_button()`): length 1 (else `BAD_LENGTH`), id `CH1`..`POWER` (else `BAD_ARG`); ACK only after the injector queued the press, else NAK `NOT_READY` (`UNSUPPORTED` with no injector) |
 | `0x20` | `SUBSCRIBE` | `u8 stream_id`, `u16 interval_ms` | 0 interval = unsubscribe |
 | `0x21` | `GET_METER` | — | one-shot meter reading |
 | `0x22` | `GET_WAVEFORM` | `u8 channel_mask`, or `u8 channel_mask`, `u32 newer_than` (stage-315) | bit0 = CH1, bit1 = CH2. With `newer_than`: when the record in force has `frame_id == newer_than`, the reply is NAK `NO_NEW_DATA` and no frame (no copy); else the frames, as with 1 byte. `newer_than` 0 never matches. Other lengths: `BAD_LENGTH`. An image before stage-315 refuses the 5-byte form with `BAD_LENGTH`, so a host falls back to 1 byte |

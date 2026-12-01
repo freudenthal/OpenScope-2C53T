@@ -56,7 +56,7 @@ python3 ../scripts/iap_flash.py     # MENU + tap Power → upgrade mode → dete
 
 Three caveats, stated plainly:
 
-- The **multimeter in this image reads DC Voltage only**, alongside the scope (EXP-23). It runs the meter chip's own auto mode. The fix for the other functions — [@Stlkv](https://github.com/Stlkv)'s corrected command header and display decoder ([#33](https://github.com/DavidClawson/OpenScope-2C53T/pull/33), [#35](https://github.com/DavidClawson/OpenScope-2C53T/pull/35)) — builds as `guest-coldtrace-meter`, tested on his unit, and becomes the default once validated on ours.
+- On the `local/usb-link` branch, `guest-coldtrace` drives all meter functions with the corrected command header and display decoder ([#33](https://github.com/DavidClawson/OpenScope-2C53T/pull/33), [#35](https://github.com/DavidClawson/OpenScope-2C53T/pull/35)). DC volts, AC volts, resistance, continuity and diode are bench-tested on one unit; **currents (mA, A), capacitance and temperature have not been checked** on any unit, so a reading there can be wrong or `---`.
 - v0.4.0 has run on **three units across both known board revisions**: bench unit #1 and [@mquerostudio](https://github.com/mquerostudio)'s unit #3 (both V1.4), and [@saulvalenzuela23](https://github.com/saulvalenzuela23)'s early unlabelled board ([#37](https://github.com/DavidClawson/OpenScope-2C53T/issues/37)). Bench unit #2 is [@Stlkv](https://github.com/Stlkv)'s V1.4, which ran development builds.
 - **It is not the default `make guest` boot path yet.** Folding it in is on the roadmap.
 
@@ -108,8 +108,8 @@ reviewable promotion-ladder spec per feature.
 | Trigger level | **S2** | Digital, SPI3 register `0x08`. The comparator fires at code − 28 on ranges 5 and 7 alike (EXP-56). Set from the device: **MOVE** hands **UP/DOWN** to the level, and the marker sits where the hardware fires (bench-checked on unit #1). |
 | Trigger modes, edge, position | **S2** | AUTO / NORMAL / SINGLE, Rising / Falling (a firmware filter — the FPGA fires on both edges, EXP-55), and horizontal position (**MOVE** twice, **LEFT/RIGHT**; trigger at mid-screen by default). Captures are time-ordered with the trigger in the middle. Guarded by `scripts/exp22_stability.py --trigger-only`, 21 scenarios with negative controls. |
 | Settings persistence | **S2** | Commissioned on hardware 2026-08-20: first record ever written to the W25Q, then restored — and pushed into the FPGA — across three consecutive power cycles. Until that day every write was refused by a build-time interlock (`SETTINGS_PERSIST_WRITES=0`) no bench build had ever enabled, so this row previously said "real" while zero records existed — the matrix's first *over*statement. **Documented gap** (still true): a change carries only if a later button press or an orderly power-off follows it. |
-| Multimeter | **S1** | In `guest-coldtrace` (the release image) the meter runs its own auto mode and reads **DC volts** alongside the scope; other functions do nothing yet. The command-header fix and the display decoder (@Stlkv, #33/#35) drive all functions in `guest-coldtrace-meter`, tested on a second unit, not yet on ours. |
-| Signal generator | **S1** | Reachable; output has never been characterised against an instrument. |
+| Multimeter | **S1** | On the `local/usb-link` branch `guest-coldtrace` selects every function (command-header fix and display decoder, #33/#35). DC V, AC V, resistance, continuity and diode are bench-tested on one unit; DC/AC mA and A, capacitance and temperature are not checked anywhere (no current source, capacitor fixture or probe on the bench). |
+| Signal generator | **S1** | On the `local/usb-link` branch the output is DAC2 on PA5 (the jack), paced by TMR7 through DMA2. Sine and square are checked against an instrument; the other 11 waveforms only by a host test against the stock tables. Amplitude about 3 % high (3.0 V reads 3.09 V), no DC offset control (the output runs from 0 V to the amplitude), frequency steps of about f² / 2.4e6 above 37 Hz. |
 | Screenshot capture (BMP) | **S0** | **Corrected 2026-10-03 — this row said S1, "has a call site and writes to flash"; neither was true.** The on-device BMP capture code had no caller and could never initialize (it needed more RAM than the shared pool holds); it was removed on 2026-11-28. Nothing writes the stock FAT volume. SAVE printed `SAVED #n` and saved nothing; it now says `SAVE: not in this build`. Screenshots work over USB: `scripts/screenshot.py` (CRC-verified, needs a held screen). |
 | Rendering path | **S3** | Flicker-free column compositor with a redraw gate. Display stability is bench-measured through the real render path (EXP-22, 2026-09-03): both channels driven, amplitude/frequency/phase varied, 11/11 scenarios lock to ≤1 px, with an on-hardware negative control that correctly fails. The scope trace **autoscales** to fill the band, so the vertical graticule does not currently mean the volts/div the status bar prints — that is the remaining S4 item. |
 | FFT spectrum + waterfall | **S2** | Analyses the live capture (2026-09-22): peak bins exact at three measured timebases, header in Hz on measured codes and refused elsewhere, labels legible on the screen. Whole-record input is time-ordered since v0.4.0. |
@@ -130,6 +130,16 @@ reviewable promotion-ladder spec per feature.
 - **The USB CDC debug shell does not enumerate on every build.** It correlates exactly with which configuration path the image uses; the mechanism is unestablished. It is a diagnostic channel, not a user feature.
 
 The story of how we got here — including the six weeks lost to a mis-clocked register read, and the several confident hypotheses that turned out to be wrong — is in the [devlog](docs/devlog/).
+
+## USB link and host tools
+
+The `local/usb-link` branch adds a link to a computer over the unit's USB-C port (USB CDC; Windows uses its own `usbser` driver, no install).
+
+- **Remote protocol** — binary frames for status, scope records, meter readings, settings, key presses, the signal generator and screenshots: [docs/design/remote_protocol.md](docs/design/remote_protocol.md).
+- **Host library, CLI and MCP server** — the `openscope` Python package in [tools/openscope_host](tools/openscope_host/README.md): `openscope info`, `scope`, `meter`, `set`, `siggen`, `screenshot`, and `openscope-mcp` for tool-using assistants.
+- **Calibration backup** — `openscope backup` saves a checked copy of the unit's calibration page (optionally the W25Q too) in a folder per unit; `backup verify` and `backup compare` check it.
+- **Update over USB** — `openscope update` makes and checks a backup, then installs a `guest-coldtrace` image over the cable with no buttons when the running firmware supports it (else through upgrade mode, MENU + Power).
+- **Desktop window** — [OpenScope-2C53T-GUI](https://github.com/freudenthal/OpenScope-2C53T-GUI): live scope, meter and signal generator, the backup and an update wizard, and a Windows package that needs no Python.
 
 ## Hardware
 
@@ -351,6 +361,8 @@ Start with the [Documentation Index](docs/README.md). Key documents:
 - [Architecture Overview](reverse_engineering/ARCHITECTURE.md) — How the hardware works
 - [FPGA Protocol](reverse_engineering/FPGA_PROTOCOL_COMPLETE.md) — ADC sampling and command interface
 - [Hardware Pinout](reverse_engineering/HARDWARE_PINOUT.md) — Every MCU pin mapped
+- [Remote Protocol](docs/design/remote_protocol.md) — The USB link (`local/usb-link` branch)
+- [Host tools](tools/openscope_host/README.md) — Python library, CLI and MCP server for the USB link
 - [Roadmap](docs/roadmap.md) — What's done, what's next, future plans
 - [Devlog](docs/devlog/) — Dated notes on what we tried, including the wrong turns
 

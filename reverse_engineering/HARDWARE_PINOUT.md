@@ -31,8 +31,8 @@
 | PA1 | Unknown | -- | -- | -- | No references found | |
 | PA2 | USART2 TX | AF | AF push-pull | 50 MHz | `FPGA_BOOT_SEQUENCE.md` step 9; `usart_tx_frame_builder` | MCU to FPGA commands |
 | PA3 | USART2 RX | Input | Floating | -- | `FPGA_BOOT_SEQUENCE.md` step 9; `usart2_isr` at 0x080277B4 | FPGA to MCU responses; same signal on debug UART RX pad |
-| PA4 | Unknown | -- | -- | -- | | Possible DAC1 output |
-| PA5 | Unknown | -- | -- | -- | | Possible DAC2 output |
+| PA4 | DAC1 output: CH1 vertical offset | Analog | -- | -- | `scope_trigger.c` (DAC1 data `0x40007408`); stock `FUN_080018a4` writes the same registers | Stock writes a calibration value here after every analog switch; the CH1 analog of PA6 (TMR13 PWM-DAC, CH2) |
+| PA5 | DAC2 output: signal generator jack | Analog | -- | -- | DAC2 data `0x40007414` (`d2dth12r`), TMR7, DMA2 channel 4; stage-280 `dac2` probe: the jack follows the DAC2 code | Fork `FPGA_SIGGEN_DAC2` path in `guest-coldtrace` |
 | PA6 | CH2 vertical-offset ref (TMR13_CH1 PWM-DAC) — **CONFIRMED** (EXP-07 2026-08-17, EXP-21 2026-08-21) | AF-PP | -- | -- | master_init TMR13 init flash 0x0802B0FE; C1DT write 0x08008C3A; ripcord contract 38 | TMR13_CH1 default pin (tmr13_mux=0, stock never remaps). PWM-DAC → RC → CH2 offset injector, the CH2 analog of DAC1/PA4 (an offset, not a trigger threshold — the trigger is SPI3 reg 0x08). Centering code ≈2544 at range 5, not 2048. Armed at boot by default since 2026-09-14 (`FPGA_CH2_TRIGGER`) |
 | PA7 | Button matrix row | Input | Pull-up | -- | `peripheral_map.md`; `input_and_housekeeping` at 0x08039188 | CH2 button row pin |
 | PA8 | Button matrix row | Input | Pull-up | -- | `peripheral_map.md`; `input_and_housekeeping` | Right button row pin |
@@ -217,16 +217,16 @@ Two 10-mode GPIO multiplexing functions control analog signal routing:
 | PE5 | Relay/MUX switching | Writes to GPIOE BOP/BCR |
 | PE6 | Relay/MUX switching | Writes to GPIOE BOP/BCR |
 
-After switching, both functions compute a floating-point calibration value and write a 12-bit result to DAC channel 2 (0x40007408). Calibration tables loaded from SPI flash at boot reside at 0x20000358-0x20000434.
+After switching, both functions compute a floating-point calibration value and write a 12-bit result to DAC1 (0x40007408, the CH1 vertical offset on PA4). Calibration tables loaded from SPI flash at boot reside at 0x20000358-0x20000434.
 
 ### DAC (Signal Generator + Calibration)
 
 | Signal | Pin | Evidence |
 |--------|-----|----------|
-| DAC CH1 output | PA4 (assumed) | `siggen_configure` at 0x08001C60; DAC_CTL at 0x40007404 |
-| DAC CH2 output | PA5 (assumed) | `gpio_mux_portc_porte` writes calibration to 0x40007408 |
+| DAC1 output (CH1 vertical offset) | PA4 | `gpio_mux_portc_porte` / `gpio_mux_porta_portb` write calibration to DAC1 data 0x40007408; fork `scope_trigger.c` |
+| DAC2 output (generator jack) | PA5 | stock feeds DAC2 data 0x40007414 from DMA2 channel 4, paced by TMR7; stage-280 `dac2` probe moved the jack |
 
-DAC register accesses confirmed: `DAC_CTL` (0x40007404) read/written by `siggen_configure`, both MUX functions, and `FUN_080018A4`. `DAC_CH2_DATA` (0x40007408) written after every analog MUX switch.
+DAC register accesses: `DAC_CTRL` (0x40007400) and the software trigger `DAC_SWTRG` (0x40007404) in `siggen_configure`, both MUX functions and `FUN_080018A4`; DAC1 12-bit right data (0x40007408) written after every analog MUX switch; DAC2 12-bit right data (0x40007414) is the generator's DMA target.
 
 ### Button Input
 
@@ -420,11 +420,13 @@ Source: `hardware_map.txt` DMA1 entries.
 
 | Register | Address | Purpose |
 |----------|---------|---------|
-| DAC_CTL | 0x40007404 | Control: bit 0 = enable |
-| DAC_CH2_DATA | 0x40007408 | Channel 2 12-bit output (lower 12 bits) |
+| DAC_CTRL | 0x40007400 | Control (channel enables, triggers, DMA enables; channel 1 in the low half, channel 2 in the high half) |
+| DAC_SWTRG | 0x40007404 | Software trigger |
+| DAC_DHR12R1 | 0x40007408 | DAC1 12-bit right-aligned data: CH1 vertical offset (PA4) |
+| DAC_DHR12R2 | 0x40007414 | DAC2 12-bit right-aligned data (`d2dth12r`): generator output (PA5) |
 
 **Uses:**
-1. **Calibration offset** -- both `gpio_mux_portc_porte` and `gpio_mux_porta_portb` write computed calibration values to DAC CH2 after every analog input switch. Formula: `result = ((gain - offset) / cal_constant) * (DAT_200000fc + 100) + offset`
+1. **Calibration offset** -- both `gpio_mux_portc_porte` and `gpio_mux_porta_portb` write computed calibration values to DAC1 (CH1 offset, PA4) after every analog input switch. Formula: `result = ((gain - offset) / cal_constant) * (DAT_200000fc + 100) + offset`
 2. **Signal generator** -- `siggen_configure` at 0x08001C60 manages 6 output channels with 300-byte waveform descriptors, frequency stepping, sweep, and modulation modes.
 
 Calibration table locations in RAM:
@@ -630,7 +632,7 @@ This sets the SWJ_CFG field (bits [26:24] in the actual register, represented as
 
 The following MCU pins have no identified function from decompilation or hardware probing:
 
-**GPIOA:** PA0, PA1, PA4, PA5, PA6 (PA4/PA5 may be DAC outputs)
+**GPIOA:** PA0, PA1
 **GPIOB:** PB1, PB2
 **GPIOC:** PC1, PC2, PC3, PC4, PC8, PC11, PC13, PC14, PC15
 **GPIOD:** PD2, PD3, PD6

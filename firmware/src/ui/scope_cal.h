@@ -70,9 +70,13 @@
  * WHAT THIS TABLE IS NOT
  * ----------------------
  * - Not per-unit. These are bench unit #1's numbers compiled into the image.
- *   Factory per-device cal exists in MCU flash at 0x08006000 (see
- *   docs/experiments and the factory-cal memory note) and our app overwrites
- *   it. Wiring that up is a separate job.
+ *   SINCE STAGE-341 the compiled table is the FALLBACK: when the unit's own
+ *   stock calibration page at 0x08006000 is valid, each channel's gain comes
+ *   from it (g = (m - 28)/150, 25 g counts per nominal division; see
+ *   scope_cal_gain_source() below and src/util/calpage.h). On bench unit #1
+ *   the table was +68 % (r4), +34 % (r8) and -18 % (r9) off the unit meter
+ *   (Hantek bench, 2026-11-29); the page gains are within 0.6 % / 2.7 %
+ *   on ranges 4-7 (stage-330). The page is read only, never written.
  * - Not offset. This is gain only. The zero point is set by the per-channel
  *   vertical-offset reference (DAC1/PA4 for CH1, TMR13/PA6 for CH2) and is
  *   re-centered per range by `fpga scope center`.
@@ -141,7 +145,7 @@ extern "C" {
  * lab-grade source would refine (not overturn) this. See the header comment
  * above before changing, and change ONLY this rather than individual rows.
  */
-#define SCOPE_CAL_SOURCE_SCALE     0.92f
+#define SCOPE_CAL_SOURCE_SCALE     0.92f   /* the compiled table only; not the page gain */
 
 typedef enum {
     SCOPE_CAL_NONE = 0,     /* unusable range — caller must show ADC counts */
@@ -214,6 +218,29 @@ void scope_cal_range_label(uint8_t ch, uint8_t range_idx, char *out, uint32_t n)
  * dump (`fpga scope cal`), whose table must not change with a UI setting
  * (EXP-70 addendum: the first probe build moved that column). */
 void scope_cal_range_label_bnc(uint8_t ch, uint8_t range_idx, char *out, uint32_t n);
+
+/*
+ * Where a channel's gain comes from (stage-341). PAGE: the unit's own stock
+ * calibration page at 0x08006000 is valid and its m for this channel is in
+ * the window, so mV/count = nominal / g with g = (m - 28)/150 and the page
+ * tier table applies (MEASURED 4-7, PROVISIONAL 0-3 and 8-9). TABLE: the
+ * compiled bench unit #1 table x SCOPE_CAL_SOURCE_SCALE and its tiers, as
+ * before stage-341. The page is read once, at the first lookup, and never
+ * written (I-40).
+ */
+typedef enum {
+    SCOPE_CAL_SRC_TABLE = 0,
+    SCOPE_CAL_SRC_PAGE,
+} scope_cal_gain_source_t;
+
+scope_cal_gain_source_t scope_cal_gain_source(uint8_t ch);
+
+/*
+ * Host tests only: choose the page bytes the next lookup reads (at least
+ * CALPAGE_LEN bytes), or NULL for "no page" (the table). The firmware never
+ * calls it; on the device the page is 0x08006000.
+ */
+void scope_cal_set_page(const uint8_t *page);
 
 #ifdef __cplusplus
 }

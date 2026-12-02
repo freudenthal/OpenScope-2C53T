@@ -7,7 +7,9 @@
  */
 
 #include "scope_cal.h"
+#include "../util/calpage.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 
 /*
@@ -82,12 +84,120 @@ static int channel_row(uint8_t ch)
     return -1;
 }
 
+/*
+ * Per-unit gain from stock's calibration page (stage-341).
+ *
+ * The page at 0x08006000 is read ONCE, at the first gain or tier lookup, by a
+ * plain memory read of the memory-mapped flash: no flash API, no copy, no
+ * write (I-40). calpage_parse() validates it (signature, sentinel, at least
+ * 30 of 60 clean offset pairs) and calpage_gain() gives g = (m - 28)/150 per
+ * channel, or 0 when m is outside 148-216. Stock draws 25 g counts per
+ * nominal 1-2-5 division (10 mV ... 10 V), so one count is
+ * page_nominal_mv[r] / g millivolts. SCOPE_CAL_SOURCE_SCALE is NOT applied:
+ * it corrects the ESP32 siggen that the compiled table was taken through,
+ * not the factory calibration.
+ *
+ * Bench (stage-330, unit page m 183/183 against the Hantek bench of
+ * decisions.md §170): ranges 4-7 within 0.6 % (CH1) and 2.7 % (CH2) of the
+ * measured gain, ranges 0-9 within 2.5 % / 4.3 %.
+ *
+ * A channel whose g is 0 (page not valid, or its m outside the window) keeps
+ * the compiled table and its tiers: a unit without a page behaves as before.
+ *
+ * On the host (tests) there is no flash at that address: the default page is
+ * NULL and tests choose one with scope_cal_set_page().
+ */
+#if defined(__arm__)
+#define SCOPE_CAL_PAGE_DEFAULT  ((const uint8_t *)0x08006000u)
+#else
+#define SCOPE_CAL_PAGE_DEFAULT  ((const uint8_t *)0)
+#endif
+
+/* Nominal mV per count at 25 counts per division: 1-2-5 V/div / 25. */
+static const float page_nominal_mv[SCOPE_CAL_RANGE_COUNT] = {
+    0.4f, 0.8f, 2.0f, 4.0f, 8.0f, 20.0f, 40.0f, 80.0f, 200.0f, 400.0f,
+};
+
+/*
+ * Tiers on the page gain. MEASURED where the bench confirmed the page gain
+ * within 3 % on BOTH channels (stage-330 step 5; stage-341 step 7 re-checks
+ * on this firmware), PROVISIONAL elsewhere: ranges 0-3 saw only levels on
+ * the screen, ranges 8-9 only +-5 to +-10 counts (decisions.md §170 limits).
+ */
+static const scope_cal_tier_t page_tier_by_range[SCOPE_CAL_RANGE_COUNT] = {
+    SCOPE_CAL_PROVISIONAL,  /* 0 */
+    SCOPE_CAL_PROVISIONAL,  /* 1 */
+    SCOPE_CAL_PROVISIONAL,  /* 2 */
+    SCOPE_CAL_PROVISIONAL,  /* 3 */
+    SCOPE_CAL_MEASURED,     /* 4 */
+    SCOPE_CAL_MEASURED,     /* 5 */
+    SCOPE_CAL_MEASURED,     /* 6 */
+    SCOPE_CAL_MEASURED,     /* 7 */
+    SCOPE_CAL_PROVISIONAL,  /* 8 */
+    SCOPE_CAL_PROVISIONAL,  /* 9 */
+};
+
+static const uint8_t *page_src = SCOPE_CAL_PAGE_DEFAULT;
+static float page_g[2];                 /* 0.0f = this channel uses the table */
+static uint8_t page_state;              /* 0 not read, 1 reading, 2 read */
+static calpage_t page_parsed;           /* used only by the one reader (claim below) */
+
+/*
+ * Read the page once. Callers may be in different tasks; the first one to
+ * claim the state parses it, and a caller that arrives during that parse
+ * (microseconds, once per boot) gets the table for that one lookup rather
+ * than waiting. page_g is written before the release store of state 2, so a
+ * caller that sees 2 sees both gains.
+ */
+static void page_load(void)
+{
+    if (__atomic_load_n(&page_state, __ATOMIC_ACQUIRE) == 2u)
+        return;
+    uint8_t expect = 0u;
+    if (!__atomic_compare_exchange_n(&page_state, &expect, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    calpage_parse(page_src, (page_src != NULL) ? CALPAGE_LEN : 0u, &page_parsed);
+    page_g[0] = calpage_gain(&page_parsed, 0u);
+    page_g[1] = calpage_gain(&page_parsed, 1u);
+    __atomic_store_n(&page_state, 2u, __ATOMIC_RELEASE);
+}
+
+/* g of a channel row once the page is read, else 0.0f (= the table). */
+static float row_page_gain(int row)
+{
+    page_load();
+    if (__atomic_load_n(&page_state, __ATOMIC_ACQUIRE) != 2u)
+        return 0.0f;
+    return page_g[row];
+}
+
+void scope_cal_set_page(const uint8_t *page)
+{
+    page_src = page;
+    page_g[0] = 0.0f;
+    page_g[1] = 0.0f;
+    __atomic_store_n(&page_state, 0u, __ATOMIC_RELEASE);
+}
+
+scope_cal_gain_source_t scope_cal_gain_source(uint8_t ch)
+{
+    const int row = channel_row(ch);
+    if (row < 0)
+        return SCOPE_CAL_SRC_TABLE;
+    return (row_page_gain(row) > 0.0f) ? SCOPE_CAL_SRC_PAGE : SCOPE_CAL_SRC_TABLE;
+}
+
 float scope_cal_mv_per_count(uint8_t ch, uint8_t range_idx)
 {
     const int row = channel_row(ch);
 
     if (row < 0 || range_idx >= SCOPE_CAL_RANGE_COUNT)
         return 0.0f;
+
+    const float g = row_page_gain(row);
+    if (g > 0.0f)
+        return page_nominal_mv[range_idx] / g;
 
     return mv_per_count[row][range_idx] * SCOPE_CAL_SOURCE_SCALE;
 }
@@ -116,6 +226,10 @@ scope_cal_tier_t scope_cal_get_tier(uint8_t ch, uint8_t range_idx)
 {
     if (channel_row(ch) < 0 || range_idx >= SCOPE_CAL_RANGE_COUNT)
         return SCOPE_CAL_NONE;
+
+    /* Page gain in force on this channel: its own tier table. */
+    if (row_page_gain(channel_row(ch)) > 0.0f)
+        return page_tier_by_range[range_idx];
 
     /* An entry with no gain cannot be anything but NONE, whatever the tier
      * table says. Keeping the two in sync is a maintenance hazard, so derive

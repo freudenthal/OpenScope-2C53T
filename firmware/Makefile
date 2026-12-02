@@ -94,6 +94,7 @@ C_SOURCES += src/util/cal_dump.c
 C_SOURCES += src/util/cal_backup_core.c
 C_SOURCES += src/util/cal_backup.c
 C_SOURCES += src/util/cal_reference.c
+C_SOURCES += src/util/calpage.c
 C_SOURCES += src/util/settings_store.c
 C_SOURCES += src/decode/decode_uart.c
 C_SOURCES += src/decode/decode_i2c.c
@@ -551,8 +552,9 @@ $(BUILD_DIR)/test_scope_measure: tests/test_scope_measure.c src/ui/scope_measure
 test-scope-measure: $(BUILD_DIR)/test_scope_measure
 	$<
 
-$(BUILD_DIR)/test_scope_cal: tests/test_scope_cal.c src/ui/scope_cal.c src/ui/scope_cal.h | $(BUILD_DIR)
-	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui $< src/ui/scope_cal.c -lm -o $@
+$(BUILD_DIR)/test_scope_cal: tests/test_scope_cal.c src/ui/scope_cal.c src/ui/scope_cal.h \
+                             src/util/calpage.c src/util/calpage.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui $< src/ui/scope_cal.c src/util/calpage.c -lm -o $@
 
 # Per-channel, per-range vertical calibration. Tests the PROPERTIES that stop
 # this table failing the way its two hardcoded predecessors did: uncalibrated
@@ -561,6 +563,19 @@ $(BUILD_DIR)/test_scope_cal: tests/test_scope_cal.c src/ui/scope_cal.c src/ui/sc
 # calibrated measurement can rescale the instrument), and the MEASURED tier's
 # agreement/doubling claims must actually hold.
 test-scope-cal: $(BUILD_DIR)/test_scope_cal
+	$<
+
+# Stock calibration page decoder (stage-341, ported from deOliveira-R
+# e425794b) and the page gain in scope_cal.c. Reads unit #1's archive page at
+# run time; the values are the ones test_calbackup.py pins for the host
+# decoder. A missing page file fails the test.
+CALPAGE_UNIT1_PAGE = $(CURDIR)/../archive/factory_cal/unit1_mcu_settings_page_0x08006000.bin
+$(BUILD_DIR)/test_calpage: tests/test_calpage.c src/util/calpage.c src/util/calpage.h \
+                           src/ui/scope_cal.c src/ui/scope_cal.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -DCALPAGE_UNIT1_PATH='"$(CALPAGE_UNIT1_PAGE)"' $< \
+		src/util/calpage.c src/ui/scope_cal.c -lm -o $@
+
+test-calpage: $(BUILD_DIR)/test_calpage
 	$<
 
 $(BUILD_DIR)/test_fw_loader: tests/test_fw_loader.c src/drivers/fw_loader.c src/drivers/fw_loader.h | $(BUILD_DIR)
@@ -625,9 +640,9 @@ test-scope-timebase: $(BUILD_DIR)/test_scope_timebase
 	$<
 
 $(BUILD_DIR)/test_scope_cursor: tests/test_scope_cursor.c src/ui/scope_cursor.c src/ui/scope_cursor.h \
-                                src/ui/scope_cal.c src/ui/scope_timebase.c | $(BUILD_DIR)
+                                src/ui/scope_cal.c src/ui/scope_timebase.c src/util/calpage.c | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui $< \
-		src/ui/scope_cursor.c src/ui/scope_cal.c src/ui/scope_timebase.c -lm -o $@
+		src/ui/scope_cursor.c src/ui/scope_cal.c src/ui/scope_timebase.c src/util/calpage.c -lm -o $@
 
 # Cursor delta readouts. The cursor is the one feature whose whole purpose is
 # measurement, and its units used to come from two floats nothing ever updated.
@@ -665,7 +680,8 @@ test-scope-freq: $(BUILD_DIR)/test_scope_freq
 # (A third, known-defects build held the #57/#58 power-cut tests until those
 # were fixed; they run in test_config_persist now.)
 CONFIG_PERSIST_SRCS = src/util/config.c src/util/settings_store.c src/drivers/flash_regions.c \
-                      src/ui/theme.c src/ui/scope_state.c src/ui/scope_cal.c src/ui/scope_timebase.c
+                      src/ui/theme.c src/ui/scope_state.c src/ui/scope_cal.c src/ui/scope_timebase.c \
+                      src/util/calpage.c
 CONFIG_PERSIST_DEPS = tests/test_config_persist.c $(CONFIG_PERSIST_SRCS) \
                       src/util/config.h src/util/settings_store.h src/drivers/flash_regions.h
 CONFIG_PERSIST_CC   = $(HOST_CC) -std=c11 -Wall -Wextra -Werror -O1 \
@@ -778,7 +794,7 @@ $(BUILD_DIR)/test_siggen: tests/test_siggen.c src/dsp/siggen_wave.c src/dsp/sigg
 test-siggen: $(BUILD_DIR)/test_siggen
 	$<
 
-.PHONY: all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-fft-live test-trig-edge test-acq-cfg test-mask-pf test-fuse test-meter-groups test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-coldtrace-usbtask guest-coldtrace-hwspi-usbtask guest-bringup-bb-faithful fpga-alt-header guest-coldtrace guest-coldtrace-meter guest-coldtrace-faulttest guest-coldtrace-siggen test-bode test-shmem-layout test-siggen
+.PHONY: all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-calpage test-scope-timebase test-scope-freq test-redraw-gate test-fft-live test-trig-edge test-acq-cfg test-mask-pf test-fuse test-meter-groups test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-coldtrace-usbtask guest-coldtrace-hwspi-usbtask guest-bringup-bb-faithful fpga-alt-header guest-coldtrace guest-coldtrace-meter guest-coldtrace-faulttest guest-coldtrace-siggen test-bode test-shmem-layout test-siggen
 
 # Bode sweep maths (step frequency, gain/phase, -3 dB bandwidth) and
 # bode_init(), which since the 2026-11-11 RAM diet fills a caller-owned result
@@ -871,7 +887,7 @@ test-xy-roll-trend: $(BUILD_DIR)/test_xy_roll_trend
 # this list nor its named exclusions (test-host, test-meter,
 # test-stock-meter-literals), or if a tests/*.c file is built by nothing.
 HOST_TESTS = test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan \
-             test-meter-word-map test-meter-groups test-scope-measure test-scope-cal \
+             test-meter-word-map test-meter-groups test-scope-measure test-scope-cal test-calpage \
              test-scope-timebase test-scope-cursor test-scope-freq test-fw-loader \
              test-esp-comm test-remote-proto test-usb-ept-flags test-usb-link-policy \
              test-config-persist test-redraw-gate test-fft-live test-fft-cmsis test-fuse test-trig-edge \

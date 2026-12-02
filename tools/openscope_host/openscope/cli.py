@@ -571,9 +571,16 @@ def _backup_progress(stage: str, done: int, total: int) -> None:
 
 
 def _backup(a) -> int:
-    """`backup`, `backup verify DIR`, `backup compare DIR (DIR2 | --live)`.
-    Only reads the unit; verify and compare DIR DIR2 open no port."""
+    """`backup`, `backup verify DIR`, `backup compare DIR (DIR2 | --live)`,
+    `backup decode SRC`. Only reads the unit; verify, compare DIR DIR2 and
+    decode open no port."""
     from . import calbackup as cb
+    if a.backup_cmd == "decode":
+        d = cb.decode_cal_page(cb.load_page(a.src))
+        print(f"decode    {a.src}")
+        for line in d.lines():
+            print(line)
+        return EXIT_OK if d.valid else EXIT_DEVICE_ERROR
     if a.backup_cmd == "verify":
         r = cb.verify_backup(a.dir)
         for line in r.notes:
@@ -818,7 +825,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("out")
     p.add_argument("--scale", type=int, default=2)
     p = sub.add_parser("backup", help="save a checked copy of the calibration page (read only); "
-                                      "also: backup verify DIR, backup compare DIR (DIR2 | --live)")
+                                      "also: backup verify DIR, backup compare DIR (DIR2 | --live), "
+                                      "backup decode SRC")
     p.add_argument("--out", metavar="DIR", help="backup root (default: %%LOCALAPPDATA%%\\OpenScope\\backups); "
                                                 "the backup goes to DIR/<unit ID>/<date_time>/")
     p.add_argument("--w25q", action="store_true",
@@ -831,6 +839,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("dir", metavar="DIR")
     c.add_argument("dir2", metavar="DIR2", nargs="?")
     c.add_argument("--live", action="store_true", help="compare with the unit that is connected")
+    d = bsub.add_parser("decode", help="print the stock calibration table of a backup (folder or "
+                                       ".bin page): offset codes per range and the gain of each "
+                                       "channel; opens no port")
+    d.add_argument("src", metavar="SRC")
     p = sub.add_parser("update", help="install a firmware image: over USB with no key presses when "
                                       "the running image allows it, else through the factory IAP "
                                       "drive (backup first, then the user enters upgrade mode); "

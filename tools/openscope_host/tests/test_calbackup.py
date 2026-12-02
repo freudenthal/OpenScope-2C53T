@@ -881,6 +881,25 @@ class TestCli(Base):
             code, out, err = self.run_cli("backup", "compare", str(folder), "--live")
         self.assertEqual(code, 2)
 
+    def test_decode_does_not_open_a_port(self):
+        good = self.tmp / "unit1.bin"
+        good.write_bytes(UNIT1_PAGE.read_bytes())
+        blank = self.tmp / "blank.bin"
+        blank.write_bytes(b"\xFF" * cb.CAL_LEN)
+        folder = self.backup()                          # the fake page has no stock signature
+        with self.no_port():
+            code, out, err = self.run_cli("backup", "decode", str(good))
+            self.assertEqual(code, 0, err)
+            self.assertIn("26.00 counts per division", out)
+            self.assertIn(" 2403 ", out)
+            for src in (blank, folder):
+                code, out, err = self.run_cli("backup", "decode", str(src))
+                self.assertEqual(code, 2, src)
+                self.assertIn("bad signature", out)
+            code, out, err = self.run_cli("backup", "decode", str(self.tmp / "missing.bin"))
+            self.assertEqual(code, 2)
+            self.assertIn("cannot read", err)
+
     def test_other_commands_still_open_with_the_check(self):
         calls = []
 
@@ -890,6 +909,94 @@ class TestCli(Base):
         with mock.patch("openscope.cli.Device.open", fake_open):
             code, out, err = self.run_cli("shell", "version")
         self.assertEqual((code, calls), (0, [True]))
+
+
+
+# Unit #1's page (upstream archive, git-tracked). A missing file fails here,
+# it does not skip: the decoder tests need a real page.
+UNIT1_PAGE = (Path(__file__).resolve().parents[3] / "archive" / "factory_cal"
+              / "unit1_mcu_settings_page_0x08006000.bin")
+
+
+def table_word(ch: int, ep: int, bank: int, rng: int) -> int:
+    """Byte offset of one table entry (ch 1/2, endpoint 0 base / 1 upper)."""
+    return cb.CALPAGE_TABLE + 4 * (ep * 30 + bank * 10 + rng) + (2 if ch == 2 else 0)
+
+
+class TestDecode(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.unit1 = UNIT1_PAGE.read_bytes()
+
+    def mutated(self, **edits) -> bytes:
+        page = bytearray(self.unit1)
+        for off, value in edits.get("u16", {}).items():
+            struct.pack_into("<H", page, off, value)
+        for off, value in edits.get("u8", {}).items():
+            page[off] = value
+        return bytes(page)
+
+    def test_unit1_archive_page(self):
+        self.assertEqual(zlib.crc32(self.unit1), 0x59E91404)     # the upstream archive's CRC32
+        d = cb.decode_cal_page(self.unit1)
+        self.assertTrue(d.valid, d.reason)
+        self.assertEqual((d.signature, d.sentinel, d.m, d.trim), (0x55, 0x0CD9, (184, 182), (-5, 4)))
+        self.assertEqual((d.clean_pairs, d.substituted, d.unusable), (60, 0, 0))
+        self.assertEqual((d.raw[0][0][0][9], d.raw[0][1][0][9]), (1628, 3218))
+        self.assertEqual([d.offset_code(1, 0, r) for r in range(10)],
+                         [2403, 2412, 2420, 2422, 2423, 2400, 2412, 2418, 2421, 2423])
+        self.assertEqual([d.offset_code(2, 0, r) for r in range(10)],
+                         [2505, 2506, 2503, 2502, 2502, 2501, 2494, 2491, 2490, 2490])
+        self.assertEqual((d.offset_code(1, 0, 9, -100), d.offset_code(1, 0, 9, 100),
+                          d.offset_code(1, 0, 9, 250)), (1628, 3218, 3218))
+        self.assertAlmostEqual(d.gain(1), 156 / 150)
+        self.assertAlmostEqual(d.counts_per_div(2), 25 * 154 / 150)
+
+    def test_bank_rule(self):
+        self.assertEqual([cb.bank_select(tb, 3) for tb in (0x10, 5, 4, 3)], [0, 0, 1, 1])
+        self.assertEqual([cb.bank_select(tb, 1) for tb in (0x10, 4, 3, 0)], [0, 1, 2, 2])
+
+    def test_outlier_entry_is_replaced_from_the_next_bank(self):
+        off = table_word(2, 1, 2, 0)                    # CH2 upper, bank 2, range 0
+        old = struct.unpack_from("<H", self.unit1, off)[0]
+        d = cb.decode_cal_page(self.mutated(u16={off: old + 100}))
+        self.assertTrue(d.valid)
+        self.assertEqual(d.flags[1][1][2][0], cb.F_SPAN | cb.F_XBANK)   # +100: span and bank
+        self.assertEqual(d.flags[1][0][2][0], cb.F_SPAN)
+        self.assertEqual((d.src_bank[1][2][0], d.substituted, d.clean_pairs), (1, 1, 59))
+        self.assertEqual(d.offset_code(2, 2, 0), d.offset_code(2, 1, 0))
+        bad = self.mutated(u16={table_word(1, 0, b, 4): 0xFFFF for b in range(3)})
+        d = cb.decode_cal_page(bad)                     # no clean bank for CH1 range 4
+        self.assertEqual((d.unusable, d.offset_code(1, 0, 4)), (3, None))
+        self.assertEqual(d.flags[0][0][1][4], cb.F_RANGE)
+
+    def test_pages_that_are_not_valid(self):
+        flat = {table_word(c, e, b, r): 0x0800 for c in (1, 2) for e in (0, 1)
+                for b in range(3) for r in range(10)}
+        flat[0x126] = 0x0800                            # keep a sentinel; every span is 0
+        cases = {
+            "blank": (b"\xFF" * cb.CAL_LEN, "signature"),
+            "signature": (self.mutated(u8={0: 0x12}), "signature"),
+            "sentinel": (self.mutated(u16={0x126: 0xFFFF}), "sentinel"),
+            "zero sentinel": (self.mutated(u16={0x126: 0}), "sentinel"),
+            "short": (self.unit1[:0x100], "short"),
+            "implausible": (self.mutated(u16=flat), "implausible"),
+        }
+        for name, (page, status) in cases.items():
+            with self.subTest(name):
+                d = cb.decode_cal_page(page)
+                self.assertEqual(d.status, status)
+                self.assertFalse(d.valid)
+                self.assertIsNone(d.offset_code(1, 0, 5))
+                self.assertIsNone(d.gain(1))
+                self.assertIn("status", d.lines()[0])
+        self.assertTrue(cb.decode_cal_page(self.mutated(u8={0: 0xAA})).valid)   # meter restore
+
+    def test_gain_outside_the_window_is_not_used(self):
+        d = cb.decode_cal_page(self.mutated(u8={0x12C: 30, 0x12D: 255}))
+        self.assertTrue(d.valid)
+        self.assertEqual((d.gain(1), d.gain(2)), (None, None))
+        self.assertIn("gain not usable", "\n".join(d.lines()))
 
 
 if __name__ == "__main__":

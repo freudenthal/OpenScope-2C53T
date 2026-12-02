@@ -28,6 +28,11 @@ the return values):
         (first, last) offsets outside it (the stock settings bytes change
         with every flash: block equal + other ranges changed is normal).
         .ok = block equal and not blank. A change of byte 0x12F is a warning.
+    decode_cal_page(page) -> CalPageDecode(status, valid, offset_code(),
+                                           gain(), counts_per_div(), lines())
+        The stock calibration table on the page (stage-330): offset codes per
+        channel, bank and range, and the gain of each channel. Never raises on
+        a bad page; .status says why it is not valid. Opens no port.
 
 Only four shell commands are ever sent: ALLOWED. Every line goes through
 guard() first. `cal backup`, `cal restore` and `mem write` cannot be sent.
@@ -577,3 +582,197 @@ def compare_cal(a: PageSource, b: PageSource) -> CalCompare:
         warnings.append("bytes changed next to the cal block, in the area the firmware labels "
                         f"calibration (0x{CAL_AREA[0]:03X}-0x{CAL_AREA[1]:03X}): {_ranges_text(near)}")
     return CalCompare(not inside, not diff, blank, inside, outside, tuple(warnings))
+
+
+# ── decode (stage-330) ────────────────────────────────────────────────
+# Decoder of the stock calibration table on the page. Ported from
+# scripts/cal_page_decode.py by MQuero. (commit ef580ffc: layout, signature,
+# sentinel) and firmware/src/util/calpage.c/.h by deOliveira-R (commit
+# e425794b: the endpoint table, the validation rules, the bank substitution,
+# the offset formula and the gain g = (m - 28) / 150). Read only.
+#
+#   0x000          signature: 0x55 normal save, 0xAA meter restore; any other
+#                  value and stock ignores the page
+#   0x038 + 4k     k = 0..59: low16 CH1, high16 CH2; k < 30 base endpoint
+#                  (position -100), k >= 30 upper endpoint (+100);
+#                  bank = (k mod 30) // 10, range = k mod 10
+#   0x126          sentinel = high16 of word 59; 0 or 0xFFFF: stock loads its
+#                  compiled-in defaults
+#   0x128, 0x129   int8 trims CH1, CH2 (not used here)
+#   0x12C, 0x12D   m CH1, CH2: amplitude-cal means; g = (m - 28) / 150
+#
+# Stock's offset code: (upper - base) / 200 * (pos + 100) + base, pos +-100.
+# Stock's gain: 150 counts = 6 divisions on range 7 at g = 1, so the screen
+# has 25 * g counts per nominal division (CALPAGE_COUNTS_PER_DIV).
+CALPAGE_TABLE = 0x038
+CALPAGE_SENTINEL = 0x126
+CALPAGE_TRIM = 0x128
+CALPAGE_M = 0x12C
+CALPAGE_LEN = 0x130                 # bytes that carry meaning
+CALPAGE_SPAN_NOM, CALPAGE_SPAN_TOL = 1580, 60
+CALPAGE_XBANK_TOL = 40
+CALPAGE_M_RANGE = (148, 216)        # g within +-20 % of 1
+CALPAGE_COUNTS_PER_DIV = 25.0
+CALPAGE_BANKS, CALPAGE_RANGES = 3, 10
+F_RANGE, F_SPAN, F_XBANK = 0x01, 0x02, 0x04
+_SUBST = ((0, 1, 2), (1, 2, 0), (2, 1, 0))
+_STATUS_TEXT = {
+    "ok": "ok",
+    "short": "short page",
+    "signature": "bad signature (stock would not restore it)",
+    "sentinel": "sentinel 0 or 0xFFFF (stock would load its defaults)",
+    "implausible": "implausible table (fewer than 30 of 60 pairs clean)",
+}
+
+
+def _dac_ok(v: int) -> bool:
+    return v not in (0, 0xFFFF) and v <= 4095
+
+
+def bank_select(tb: int, mask: int) -> int:
+    """Stock's bank rule: timebase code >= 5 -> 0; code 4 or both channels on
+    (mask 3) -> 1; else 2."""
+    if tb >= 5:
+        return 0
+    return 1 if tb == 4 or mask == 3 else 2
+
+
+@dataclass(frozen=True)
+class CalPageDecode:
+    status: str                     # a key of _STATUS_TEXT
+    signature: int
+    sentinel: int
+    m: Tuple[int, int]              # CH1, CH2
+    trim: Tuple[int, int]
+    raw: Tuple                      # raw[ch 0/1][endpoint 0/1][bank][range]
+    flags: Tuple                    # same shape, F_* bits
+    src_bank: Tuple                 # [ch][bank][range]: bank used, -1 none
+    clean_pairs: int                # of 60
+    substituted: int
+    unusable: int
+
+    @property
+    def valid(self) -> bool:
+        return self.status == "ok"
+
+    @property
+    def reason(self) -> str:
+        return _STATUS_TEXT[self.status]
+
+    def offset_code(self, ch: int, bank: int, rng: int, pos: int = 0) -> Optional[int]:
+        """Stock's offset code (DAC1 for ch 1, TMR13 for ch 2) for one range at
+        vertical position pos, from the clean pair (after substitution);
+        None when the page is not valid or no bank of that range is clean."""
+        if not self.valid:
+            return None
+        s = self.src_bank[ch - 1][bank][rng]
+        if s < 0:
+            return None
+        base, upper = self.raw[ch - 1][0][s][rng], self.raw[ch - 1][1][s][rng]
+        pos = max(-100, min(100, pos))
+        v = int((upper - base) / 200.0 * (pos + 100) + base)
+        return max(0, min(4095, v))
+
+    def gain(self, ch: int) -> Optional[float]:
+        """g = (m - 28) / 150 of one channel; None when the page is not valid
+        or m is outside CALPAGE_M_RANGE."""
+        m = self.m[ch - 1]
+        if not self.valid or not CALPAGE_M_RANGE[0] <= m <= CALPAGE_M_RANGE[1]:
+            return None
+        return (m - 28) / 150.0
+
+    def counts_per_div(self, ch: int) -> Optional[float]:
+        g = self.gain(ch)
+        return None if g is None else CALPAGE_COUNTS_PER_DIV * g
+
+    def lines(self) -> List[str]:
+        out = [f"status    {self.reason}",
+               f"signature 0x{self.signature:02X}   sentinel 0x{self.sentinel:04X}   "
+               f"clean pairs {self.clean_pairs} of 60, {self.substituted} substituted, "
+               f"{self.unusable} unusable"]
+        if not self.valid:
+            return out
+        for ch in (1, 2):
+            g = self.gain(ch)
+            gtext = (f"g {g:.4f} = {self.counts_per_div(ch):.2f} counts per division"
+                     if g is not None else "gain not usable")
+            out.append(f"CH{ch}       m {self.m[ch - 1]}, {gtext}; trim {self.trim[ch - 1]}")
+        out.append("offset code at position 0 (midpoint of base and upper), ranges 0-9"
+                   "  (* = from another bank, - = none):")
+        for ch in (1, 2):
+            for b in range(CALPAGE_BANKS):
+                cells = []
+                for r in range(CALPAGE_RANGES):
+                    code = self.offset_code(ch, b, r)
+                    mark = "*" if code is not None and self.src_bank[ch - 1][b][r] != b else " "
+                    cells.append(f"{code:5d}{mark}" if code is not None else "    - ")
+                out.append(f"  CH{ch} bank {b}" + "".join(cells))
+        out.append("the table reading follows issue #28 and e425794b; the gain and offset "
+                   "formulas are stock's, not checked against this unit here")
+        return out
+
+
+def decode_cal_page(page: bytes) -> CalPageDecode:
+    """Decode the stock calibration table of a page. Never raises on a bad
+    page: status says why it is not valid."""
+    page = bytes(page)
+    z3 = lambda fill: [[[[fill] * CALPAGE_RANGES for _ in range(CALPAGE_BANKS)]
+                        for _ in range(2)] for _ in range(2)]
+    raw, flags = z3(0), z3(0)
+    src = [[[-1] * CALPAGE_RANGES for _ in range(CALPAGE_BANKS)] for _ in range(2)]
+
+    def done(status, sig=0, sent=0, m=(0, 0), trim=(0, 0), clean=0, subst=0, unus=0):
+        freeze = lambda x: tuple(freeze(i) for i in x) if isinstance(x, list) else x
+        return CalPageDecode(status, sig, sent, m, trim, freeze(raw), freeze(flags), freeze(src),
+                             clean, subst, unus)
+
+    if len(page) < CALPAGE_LEN:
+        return done("short")
+    for k in range(60):
+        lo, hi = struct.unpack_from("<HH", page, CALPAGE_TABLE + 4 * k)
+        e, b, r = k // 30, (k % 30) // 10, k % 10
+        raw[0][e][b][r], raw[1][e][b][r] = lo, hi
+    sig, sent = page[0], raw[1][1][2][9]
+    m = (page[CALPAGE_M], page[CALPAGE_M + 1])
+    trim = struct.unpack_from("<bb", page, CALPAGE_TRIM)
+    if sig not in (0x55, 0xAA):
+        return done("signature", sig, sent, m, trim)
+    if sent in (0, 0xFFFF):
+        return done("sentinel", sig, sent, m, trim)
+    for c in range(2):
+        for e in range(2):
+            for b in range(CALPAGE_BANKS):
+                for r in range(CALPAGE_RANGES):
+                    if not _dac_ok(raw[c][e][b][r]):
+                        flags[c][e][b][r] |= F_RANGE
+        for b in range(CALPAGE_BANKS):
+            for r in range(CALPAGE_RANGES):
+                lo, hi = raw[c][0][b][r], raw[c][1][b][r]
+                if 0 in (lo, hi) or 0xFFFF in (lo, hi):
+                    continue
+                if abs(hi - lo - CALPAGE_SPAN_NOM) > CALPAGE_SPAN_TOL:
+                    flags[c][0][b][r] |= F_SPAN
+                    flags[c][1][b][r] |= F_SPAN
+        for e in range(2):
+            for r in range(CALPAGE_RANGES):
+                vals = sorted(raw[c][e][b][r] for b in range(CALPAGE_BANKS) if _dac_ok(raw[c][e][b][r]))
+                if len(vals) < 2:
+                    continue
+                med = vals[1] if len(vals) == 3 else (vals[0] + vals[1]) / 2
+                for b in range(CALPAGE_BANKS):
+                    x = raw[c][e][b][r]
+                    if _dac_ok(x) and abs(x - med) > CALPAGE_XBANK_TOL:
+                        flags[c][e][b][r] |= F_XBANK
+    clean = subst = unus = 0
+    for c in range(2):
+        for b in range(CALPAGE_BANKS):
+            for r in range(CALPAGE_RANGES):
+                ok = lambda s: flags[c][0][s][r] == 0 and flags[c][1][s][r] == 0
+                clean += ok(b)
+                for s in _SUBST[b]:
+                    if ok(s):
+                        src[c][b][r] = s
+                        subst += s != b
+                        break
+                unus += src[c][b][r] < 0
+    return done("ok" if clean >= 30 else "implausible", sig, sent, m, trim, clean, subst, unus)
